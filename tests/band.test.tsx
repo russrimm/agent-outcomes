@@ -176,9 +176,8 @@ describe('board', () => {
     expect(html).toContain('\\u003cscript>alert(1)\\u003c/script>')
     expect(html).toContain('not a bill')
     expect(html).toContain('id="card"')
-    expect(html.split('id="pt-logo"').length).toBe(2)
-    expect(html).toContain('href="#pt-logo"')
-    expect(html).toContain('<link rel="icon" href="data:image/svg+xml,')
+    expect(html).toContain('<title>Agent Outcomes</title>')
+    expect(html).not.toContain('pt-logo')
     expect(html).toContain('id="c-time"')
     expect(html).not.toContain('innerHTML')
     expect(html).toContain('id="theme"')
@@ -350,6 +349,7 @@ const BAND = {
   component: 'AbovePrompt',
   props: { hasSurvey: false, isWorking: false, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 12 }, view: {} },
 } as const
+const pathKey = (path: string) => path.replaceAll('\\', '/').replace(/^[A-Za-z]:(?=\/)/, '')
 
 test('the band switches between compact and details on terminal and desktop', async ($, on) => {
   mock.clock(on)
@@ -377,9 +377,11 @@ test('the row takes bodyColumns only in the terminal, where a Button is as wide 
   mock.store(on)
   for (const [surface, width] of [['terminal', 100], ['vscode', undefined]] as const) {
     const ui = await $.ui.mount({ plugin: 'ponytail', surface, ...BAND })
-    expect((await ui.find({ type: 'Box' }))?.props.width).toBe(width)
+    expect(await ui.find({ key: 'band-layout' })).toBeDefined()
+    expect((await ui.find({ key: 'band-layout' }))?.props.width).toBe(width)
     await ui.press({ key: 'details' })
-    expect((await ui.find({ type: 'Box' }))?.props.width).toBe(width)
+    expect(await ui.find({ key: 'band-layout' })).toBeDefined()
+    expect((await ui.find({ key: 'band-layout' }))?.props.width).toBe(width)
     await ui.unmount()
   }
 })
@@ -391,7 +393,7 @@ test('the details view has its line without empty rows, and off the terminal its
     const ui = await $.ui.mount({ plugin: 'ponytail', surface, ...BAND })
     await ui.press({ key: 'details' })
     expect(await ui.find({ type: 'Text', text: /─/ })).toBeDefined()
-    expect((await ui.find({ type: 'Box' }))?.props.gap).toBe(0)
+    expect((await ui.find({ key: 'band-layout' }))?.props.gap).toBe(0)
     const cost = (await ui.find({ key: 'cost' }))?.props
     expect(surface === 'terminal' ? cost?.width : cost?.flexGrow).toBe(surface === 'terminal' ? 31 : 1)
     // The view is stored, so the next surface would start in details: switch back.
@@ -401,7 +403,7 @@ test('the details view has its line without empty rows, and off the terminal its
   // The desktop keeps a gap above its SVG, whose top line would otherwise touch the buttons.
   const ui = await $.ui.mount({ plugin: 'ponytail', surface: 'desktop', ...BAND })
   await ui.press({ key: 'details' })
-  expect((await ui.find({ type: 'Box' }))?.props.gap).toBe(1)
+  expect((await ui.find({ key: 'band-layout' }))?.props.gap).toBe(1)
   await ui.unmount()
 })
 
@@ -409,7 +411,7 @@ test('after /ponytail band the band draws nothing', async ($, on) => {
   mock.clock(on)
   mock.store(on)
   on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
-  on('fs.read', ($, e, next) => (e.path === '/home/u/.claude/.ponytail-band' ? { value: 'off' } : next(e)))
+  on('fs.read', ($, e, next) => (pathKey(e.path) === pathKey('/home/u/.claude/.ponytail-band') ? { value: 'off' } : next(e)))
   // What Claude Code draws without the band.
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
@@ -428,7 +430,7 @@ for (const command of ['clear', 'resume', 'branch']) {
     mock.store(on)
     let session = 's1'
     on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
-    on('fs.read', ($, e, next) => (e.path === '/home/u/.claude/.ponytail-active' ? { value: 'full' } : next(e)))
+    on('fs.read', ($, e, next) => (pathKey(e.path) === pathKey('/home/u/.claude/.ponytail-active') ? { value: 'full' } : next(e)))
     on('session.repo', () => ({ value: { root: '/repo/shop' } }) as never)
     on('session.id', () => ({ value: session }))
     // /clear, /resume and /branch go on under another session id; /help stays in this one.
@@ -741,7 +743,7 @@ for (const [before, after] of [['old', 'shop'], ['my app', 'my_app'], ['shop', '
   test(`a task moving from ${before} to ${after} keeps its counters and project on a worker save`, async ($, on) => {
     mock.clock(on)
     mock.store(on)
-    const dir = '/home/u/.config/ponytail/band'
+    const dir = pathKey('/home/u/.config/ponytail/band')
     const file = (name: string) => `${dir}/${name.replace(/[^\w.-]/g, '_')}.csv`
     const row = `s1-0,1970-01-01 00:00,${before},Fix cart,0.50,3,12.0,9000,100,,0,0,0,not run,full`
     const files: Record<string, string> = { [file(before)]: CSV_HEADER + '\n' + row }
@@ -768,11 +770,11 @@ for (const [before, after] of [['old', 'shop'], ['my app', 'my_app'], ['shop', '
       saved = input.row
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     })
-    on('fs.exists', ($, e) => ({ value: e.path in files }))
-    on('fs.read', ($, e) => (e.path in files ? { value: files[e.path] } : { deny: 'missing' }) as never)
-    on('fs.list', ($, e) => ({ value: e.path === dir ? Object.keys(files).map(p => ({ name: p.slice(dir.length + 1), kind: 'file' })) : [] }) as never)
+    on('fs.exists', ($, e) => ({ value: pathKey(e.path) in files }))
+    on('fs.read', ($, e) => (pathKey(e.path) in files ? { value: files[pathKey(e.path)] } : { deny: 'missing' }) as never)
+    on('fs.list', ($, e) => ({ value: pathKey(e.path) === dir ? Object.keys(files).map(p => ({ name: p.slice(dir.length + 1), kind: 'file' })) : [] }) as never)
     on('fs.write', ($, e) => {
-      if (e.path.endsWith('/board.html')) pages.push(e.text)
+      if (pathKey(e.path).endsWith('/board.html')) pages.push(e.text)
       return { value: undefined }
     })
     on('session.start', ($, e) => ({ cwd: e.cwd }))
@@ -799,7 +801,7 @@ test('the transcript is found with no classic hook, in its named folder or any o
   mock.clock(on)
   mock.store(on)
   let session = 's1'
-  const projects = '/home/u/.claude/projects'
+  const projects = pathKey('/home/u/.claude/projects')
   let titles: Record<string, string> = { [`${projects}/-repo-shop-v2/s1.jsonl`]: 'Cart totals' }
   on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
   on('session.repo', () => ({ value: { root: '/repo/shop' } }) as never)
@@ -809,17 +811,17 @@ test('the transcript is found with no classic hook, in its named folder or any o
   on('session.usage', () => ({ value: { startedAt: 0, cost: { usd: 0.5 } } }) as never)
   const listed: string[] = []
   on('fs.list', ($, e) => {
-    listed.push(e.path)
-    return { value: e.path === projects ? [{ name: '-repo-shop-v2', kind: 'dir' }, { name: 'notes.txt', kind: 'file' }, { name: '-wt', kind: 'dir' }] : [] } as never
+    listed.push(pathKey(e.path))
+    return { value: pathKey(e.path) === projects ? [{ name: '-repo-shop-v2', kind: 'dir' }, { name: 'notes.txt', kind: 'file' }, { name: '-wt', kind: 'dir' }] : [] } as never
   })
-  on('fs.exists', ($, e) => ({ value: e.path in titles }))
+  on('fs.exists', ($, e) => ({ value: pathKey(e.path) in titles }))
   const rows: string[] = []
   on('process.run', ($, e) => {
     if (e.argv[0] === 'node') {
       rows.push(JSON.parse(e.init!.stdin!).row)
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
-    const title = e.argv[0] === 'grep' && e.argv[1] === '-F' ? titles[e.argv.at(-1) ?? ''] : undefined
+    const title = e.argv[0] === 'grep' && e.argv[1] === '-F' ? titles[pathKey(e.argv.at(-1) ?? '')] : undefined
     return { value: { exitCode: title ? 0 : 1, stdout: title ? `${JSON.stringify({ type: 'custom-title', customTitle: title })}\n` : '', stderr: '' } } as never
   })
   on('fs.read', () => ({ deny: 'missing' }) as never)

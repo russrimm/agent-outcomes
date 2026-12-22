@@ -3,7 +3,6 @@
 
 import { parseCsv, taskReader, snapshots, workerTotals } from './rows.mjs'
 import { navigation } from './navigation.mjs'
-import { LOGO_PATHS, LOGO_VIEWBOX } from './logo'
 
 export const duration = (minutes: number) =>
   minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
@@ -17,7 +16,7 @@ export const elapsed = (ms: number) => {
 }
 
 export const fmtTokens = (n: number) =>
-  n < 1000 ? `${n}` : n < 1e6 ? `${+(n / 1e3).toFixed(1)}k` : `${+(n / 1e6).toFixed(1)}M`
+  n < 1000 ? `${n}` : n < 1e6 ? `${+(n / 1e3).toFixed(1)}k` : n < 1e9 ? `${+(n / 1e6).toFixed(1)}M` : `${+(n / 1e9).toFixed(1)}B`
 
 export type Task = {
   key: string
@@ -32,7 +31,10 @@ export type Task = {
   tests: string
   level: string
   model: string
+  usage?: { name: string, calls: number, input: number, output: number, cacheRead: number | null, cacheWrite: number | null, cost: number | null }[]
 }
+
+type Outcomes = { projects: { project: string, coverageFrom: string | null, collectedThrough: string | null, days: { day: string, commits: number, merged: number, releases: number }[] }[], collectedAt: string | null }
 
 export { parseCsv }
 
@@ -86,6 +88,28 @@ export function costSummary(tasks: Pick<Task, 'cost'>[]) {
   return { total: count || !tasks.length ? total : null, average: count ? total / count : null }
 }
 
+export function sessionStartHours(tasks: Pick<Task, 'started'>[]) {
+  const counts = Array.from({ length: 7 }, () => Array(24).fill(0))
+  for (const task of tasks) {
+    const date = new Date(task.started)
+    if (!Number.isNaN(date.getTime())) counts[date.getDay()][date.getHours()]++
+  }
+  return counts
+}
+
+export function formatSummary(rows: string[][], format: string) {
+  if (format === 'csv') {
+    const cell = (value: string) => {
+      let text = String(value)
+      if (/^\s*[=+@-]/.test(text)) text = "'" + text
+      return '"' + text.replace(/"/g, '""') + '"'
+    }
+    return [['Metric', 'Value'], ...rows].map(row => row.map(cell).join(',')).join('\n')
+  }
+  const plain = (value: string) => String(value).replace(/[\r\n]+/g, ' ').replace(/[|]/g, '\\|')
+  return '# Agent Outcomes local summary\n\n' + rows.map(row => '- **' + plain(row[0]) + ':** ' + plain(row[1])).join('\n') + '\n'
+}
+
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 const day = (ms: number) => {
   const d = new Date(ms)
@@ -104,11 +128,9 @@ const CSS = `:root{color-scheme:dark;--bg:#060606;--panel:#0c0c0c;--card:linear-
 @media (prefers-color-scheme:light){:root[data-theme=system]{${LIGHT}}}
 *{box-sizing:border-box}html,body{margin:0}body{background:var(--bg);color:var(--text);font:14px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 .num{font-family:${MONO_CSS};font-variant-numeric:tabular-nums;letter-spacing:-.03em}
-.sprite{position:absolute;width:0;height:0;overflow:hidden}
 .app{display:grid;grid-template-columns:302px minmax(0,1fr);min-height:100vh}
 .side{border-right:1px solid var(--line);padding:24px 16px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh}
 .brand{display:flex;align-items:center;gap:10px;font:600 15px/1 ${MONO_CSS};padding:0 10px 24px}
-.logo{width:28px;height:32px;flex:none}.logo svg{width:100%;height:100%;display:block}
 .side-label{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);padding:6px 10px}
 #projects{min-height:0;overflow-y:auto}
 .nav-line{display:flex;align-items:center;border-radius:10px;min-width:0}
@@ -166,6 +188,11 @@ h1{margin:2px 0 0;font-size:26px;font-weight:650;letter-spacing:-.02em}.top p{ma
 .chip{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:10px;background:var(--track);border:1px solid var(--line);color:var(--text);font:inherit;font-size:13px;cursor:pointer}
 .chip .x{color:var(--faint)}.chip[aria-pressed=false]{opacity:.45}
 .grid2{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(340px,1fr);gap:14px;align-items:start}
+.usage{padding:20px 22px;margin-bottom:14px}.usage .sub{margin:2px 0 14px}
+.usage-totals{display:flex;flex-wrap:wrap;gap:12px 26px;margin:12px 0 18px}
+.usage-total{min-width:120px}.usage-total .num{font-size:20px}
+.usage-model{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
+.usage-model .name{overflow-wrap:anywhere}.usage-model .sub{margin:0;text-align:right}
 .list{padding:20px 0 6px;margin-bottom:14px;overflow:hidden}
 .list-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 22px 14px}
 h3{margin:0;font-size:15px;font-weight:600}h3 .n{color:var(--faint);font-weight:400;margin-left:4px}
@@ -195,6 +222,7 @@ td.empty{text-align:center;color:var(--faint);padding:32px}
 #heat{display:block;width:100%;height:auto}.cell-empty{fill:var(--empty)}.glow-cell{opacity:calc(var(--glow) * .45)}.day{fill:var(--faint);font:12px ${MONO_CSS}}
 .heroes{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:20px}.hero-label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}.hero-label i{font-style:normal;font-size:11px}.hero-value{font-size:30px;margin-top:4px;white-space:nowrap}.hero-sub{font-size:12px;color:var(--faint);margin-top:2px}.hero-sub b{color:var(--ok);font-weight:500;margin-right:6px}
 #facts{margin-top:16px}.fact{display:flex;justify-content:space-between;gap:12px;padding:11px 0;border-top:1px solid var(--line);color:var(--muted)}.fact .num{color:var(--text)}
+.hours-wrap{overflow:auto}.hours{width:auto;min-width:680px}.hours th,.hours td{padding:4px;text-align:center;border:0;min-width:24px}.hours th:first-child,.hours td:first-child{padding:4px;text-align:left}.hours td{font:11px ${MONO_CSS};color:var(--text);border-radius:3px}
 footer{color:var(--faint);font-size:12px;margin-top:22px}
 dialog{border:1px solid var(--line);border-radius:18px;padding:0;background:var(--panel);color:var(--text);box-shadow:0 24px 70px rgba(0,0,0,.4);width:min(840px,92vw)}
 dialog::backdrop{background:rgba(0,0,0,.55)}
@@ -237,18 +265,20 @@ const APP = `(function () {
   function shortDate(key) { return MONTHS[+key.slice(5, 7) - 1] + ' ' + +key.slice(8, 10) }
   function dur(min) { return min < 60 ? min + 'm' : Math.floor(min / 60) + 'h ' + (min % 60) + 'm' }
   function time(ms) { var s = Math.round(ms / 1000); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + (s % 60) + 's' : dur(Math.round(s / 60)) }
-  function tok(n) { return n === null ? 'Unknown' : n < 1000 ? String(Math.round(n)) : n < 1e6 ? +(n / 1e3).toFixed(1) + 'k' : +(n / 1e6).toFixed(1) + 'M' }
+  function tok(n) { return n === null ? 'Unknown' : n < 1000 ? String(Math.round(n)) : n < 1e6 ? +(n / 1e3).toFixed(1) + 'k' : n < 1e9 ? +(n / 1e6).toFixed(1) + 'M' : +(n / 1e9).toFixed(1) + 'B' }
   function money(n) { return n === null ? 'Unknown' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }
   function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's') }
   function add(a, b) { return a + b }
   var METRICS = {
     sessions: { label: 'Threads', pick: function () { return 1 }, fmt: String },
     time: { label: 'Agent time', pick: function (t) { return t.agentMinutes * 60000 }, fmt: time },
-    cost: { label: 'Known cost', pick: function (t) { return t.cost ?? 0 }, fmt: money },
+    cost: { label: D.costLabel || 'Known cost', pick: function (t) { return t.cost ?? 0 }, fmt: money },
     tokens: { label: 'Tokens', pick: function (t) { return t.tokens }, fmt: tok }
   }
   function total(list, pick) { return list.map(pick).reduce(add, 0) }
   var costSummary = ${costSummary.toString()}
+  var sessionStartHours = ${sessionStartHours.toString()}
+  var formatSummary = ${formatSummary.toString()}
   function metricTotal(list, metric) {
     if (metric === METRICS.sessions && isOverview()) return threadCount(list)
     if (state.node.kind === 'agent' && !state.node.rows.length) return null
@@ -474,13 +504,13 @@ const APP = `(function () {
     shown.forEach(function (p) {
       var b = h('button', 'chip'), d = h('span', 'dot'); b.type = 'button'; b.setAttribute('aria-pressed', String(!state.hidden[p])); d.style.setProperty('--c', colorOf(p))
       b.append(d, document.createTextNode(p), h('span', 'x', state.hidden[p] ? '+' : '×'))
-      b.addEventListener('click', function () { state.hidden[p] = !state.hidden[p]; chart(); card() })
+      b.addEventListener('click', function () { state.hidden[p] = !state.hidden[p]; chart(); usage(); outcomes(); hours(); card() })
       box.append(b)
     })
   }
 
   function pill(text) {
-    var kind = /passed/.test(text) ? 'ok' : /failed/.test(text) ? 'bad' : /stale/.test(text) ? 'warn' : ''
+    var kind = /failed|errors?/.test(text) ? 'bad' : /passed/.test(text) ? 'ok' : /stale/.test(text) ? 'warn' : ''
     var p = h('span', 'pill ' + kind); p.append(h('i'), document.createTextNode(text || 'not run')); return p
   }
 
@@ -585,6 +615,76 @@ const APP = `(function () {
   }
 
   // The last 12 weeks as a honeycomb: a column per week, a row per weekday, the colour is the day's agent time.
+  function usage() {
+    var panel = byId('usage-panel')
+    panel.hidden = !D.tasks.some(function (t) { return Array.isArray(t.usage) })
+    if (panel.hidden) return
+    var rows = inDays(scope(), days(span())).filter(function (t) { return !state.hidden[t.project] })
+    var entries = rows.flatMap(function (t) { return t.usage || [] })
+    var totals = byId('usage-totals'), models = byId('usage-models'), note = byId('usage-note')
+    totals.textContent = ''; models.textContent = ''
+    note.textContent = 'Cache reads and writes are included in input. Values reflect the selected scope and period.'
+    if (!entries.length) { models.append(h('div', 'sub', 'No model usage recorded for this selection.')); return }
+    if (rows.some(function (t) { return !Array.isArray(t.usage) })) note.textContent += ' Some sessions lack a model breakdown.'
+    function sum(items, field) {
+      return items.some(function (item) { return item[field] == null }) ? null
+        : items.reduce(function (n, item) { return n + item[field] }, 0)
+    }
+    ;[['Model requests', 'calls'], ['Input', 'input'], ['Output', 'output'], ['Cache reads', 'cacheRead'], ['Cache writes', 'cacheWrite']].forEach(function (item) {
+      var value = sum(entries, item[1]), box = h('div', 'usage-total')
+      box.append(h('div', 'sub', item[0]), h('div', 'num', value === null ? 'Unknown' : item[1] === 'calls' ? value.toLocaleString('en-US') : tok(value)))
+      totals.append(box)
+    })
+    var grouped = new Map()
+    entries.forEach(function (entry) {
+      if (!grouped.has(entry.name)) grouped.set(entry.name, [])
+      grouped.get(entry.name).push(entry)
+    })
+    Array.from(grouped.entries()).sort(function (a, b) { return sum(b[1], 'calls') - sum(a[1], 'calls') }).forEach(function (item) {
+      var list = item[1], row = h('div', 'usage-model'), cost = sum(list, 'cost')
+      row.append(h('span', 'name', item[0]), h('span', 'sub', sum(list, 'calls').toLocaleString('en-US') + ' requests · ' +
+        tok(sum(list, 'input')) + ' input · ' + tok(sum(list, 'output')) + ' output · ' +
+        tok(sum(list, 'cacheRead')) + ' cache read · ' + tok(sum(list, 'cacheWrite')) + ' cache write · ' + money(cost) + ' credit value'))
+      models.append(row)
+    })
+  }
+
+  function outcomes() {
+    var panel = byId('outcomes-panel'), body = byId('outcomes-body')
+    panel.hidden = !D.outcomes
+    if (panel.hidden) return
+    body.textContent = ''
+    if (!isOverview()) { body.textContent = 'Repository outcomes are available at project or board level, not attributable to a session.'; return }
+    var keys = days(span())
+    var selected = new Set(inDays(scope(), keys).filter(function (t) { return !state.hidden[t.project] }).map(function (t) { return t.project.toLowerCase() }))
+    var projects = D.outcomes.projects.filter(function (p) { return selected.has(p.project.toLowerCase()) })
+    var records = projects.flatMap(function (p) { return p.days.filter(function (d) { return keys.indexOf(d.day) >= 0 }) })
+    var totals = ['commits', 'merged', 'releases'].map(function (key) { return records.reduce(function (n, d) { return n + d[key] }, 0) })
+    var covered = projects.filter(function (p) { return p.coverageFrom && p.collectedThrough && p.coverageFrom <= keys[keys.length - 1] && p.collectedThrough >= keys[0] })
+    body.append(h('div', '', covered.length ? totals[0] + ' recorded commits · ' + totals[1] + ' merged PRs · ' + totals[2] + ' releases' : 'No matching data covers the selected period; try a longer period.'))
+    var ranges = projects.map(function (p) { return p.project + ': ' + (p.coverageFrom || 'unknown') + ' to ' + (p.collectedThrough || 'unknown') }).join('; ')
+    body.append(h('div', 'sub', 'ProjectStatusPromoter local snapshot · collected ' + (D.outcomes.collectedAt || 'unknown') + ' · ' + projects.length + '/' + selected.size + ' projects matched · coverage: ' + (ranges || 'unknown') + '. Dates follow the source ledger. Counts are recorded events, potentially incomplete or stale; they do not imply Copilot caused the outcomes.'))
+  }
+
+  function hours() {
+    var panel = byId('hours-panel'), body = byId('hours-body')
+    panel.hidden = !D.tasks.some(function (t) { return Array.isArray(t.usage) })
+    if (panel.hidden) return
+    var counts = sessionStartHours(inDays(scope(), days(span())).filter(function (t) { return !state.hidden[t.project] }))
+    var max = Math.max.apply(null, counts.flat().concat([0])), labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+    body.textContent = ''
+    counts.forEach(function (row, day) {
+      var tr = h('tr'), th = h('th', '', labels[day]); th.scope = 'row'; tr.append(th)
+      row.forEach(function (n, hour) {
+        var cell = h('td', '', n ? String(n) : '·')
+        cell.title = labels[day] + ' ' + two(hour) + ':00: ' + plural(n, 'session start')
+        if (n) cell.style.backgroundColor = heatColor(n / max)
+        tr.append(cell)
+      })
+      body.append(tr)
+    })
+  }
+
   function heat() {
     var s = byId('heat'), list = scope(), keys = days(84), vals = perDay(list, keys, METRICS.time.pick), max = Math.max.apply(null, vals.concat([0]))
     var r = 17, w = Math.sqrt(3) * r, left = 44, top = r + 2, firstDow = new Date(keys[0] + 'T12:00').getDay(), cols = Math.ceil((84 + firstDow) / 7); s.textContent = ''
@@ -642,6 +742,8 @@ const APP = `(function () {
       byId('c-' + key).textContent = value === null ? 'Unknown' : m.fmt(value)
     })
     byId('c-sessions').previousElementSibling.textContent = METRICS.sessions.label
+    byId('c-cost').previousElementSibling.textContent = METRICS.cost.label
+    byId('c-source').textContent = D.sourceLabel || 'measured in Claude Code'
     var g = byId('c-stream'), W = 1200, base = 600, topY = 380; g.textContent = ''
     var layers = projects.map(function (p) { return perDay(cur.filter(function (t) { return t.project === p }), keys, METRICS.time.pick) })
     var totals = keys.map(function (_, i) { return layers.reduce(function (a, r) { return a + r[i] }, 0) }), max = Math.max.apply(null, totals.concat([0]))
@@ -666,17 +768,44 @@ const APP = `(function () {
   }
   function render() {
     names = Array.from(new Set(inDays(scope(), days(span())).map(function (t) { return t.project })))
-    sidebar(); header(); kpis(); chart(); table(); heat(); card()
+    sidebar(); header(); kpis(); chart(); table(); usage(); outcomes(); hours(); heat(); card()
   }
 
   function download(blob, name) { var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click() }
-  // The saved card carries its own copy of the logo, so it stands alone.
-  function cardText() { var c = byId('card').cloneNode(true); c.querySelector('defs').append(byId('pt-logo').cloneNode(true)); return new XMLSerializer().serializeToString(c) }
-  function saveSvg() { download(new Blob([cardText()], { type: 'image/svg+xml' }), 'ponytail-card.svg') }
+  function summaryRows() {
+    var keys = days(span()), rows = inDays(scope(), keys).filter(function (t) { return !state.hidden[t.project] })
+    var result = [
+      ['Scope', byId('crumb').textContent],
+      ['Period', keys[0] + ' to ' + keys[keys.length - 1]],
+      [METRICS.sessions.label, String(metricTotal(rows, METRICS.sessions))],
+      ['Agent time', time(total(rows, METRICS.time.pick))],
+      [METRICS.cost.label, money(costSummary(rows).total)],
+      ['Tokens (input + output)', tok(metricTotal(rows, METRICS.tokens))],
+      ['Test summaries', rows.filter(function (t) { return t.tests }).map(function (t) { return t.tests }).join('; ') || 'Unknown'],
+      ['Notes', 'Local snapshot only. Test summaries may be stale or missing. Agent durations may overlap. Cost is not an invoice; missing credits are excluded. Cache counts are included in input.']
+    ]
+    var models = new Map()
+    rows.forEach(function (t) { (t.usage || []).forEach(function (u) {
+      if (!models.has(u.name)) models.set(u.name, [])
+      models.get(u.name).push(u)
+    }) })
+    models.forEach(function (items, name) {
+      function sum(key) { return items.some(function (i) { return i[key] == null }) ? 'Unknown' : String(items.reduce(function (a, i) { return a + i[key] }, 0)) }
+      result.push(['Model ' + name, sum('calls') + ' requests; ' + sum('input') + ' input; ' + sum('output') + ' output; ' + sum('cacheRead') + ' cache read; ' + sum('cacheWrite') + ' cache write'])
+    })
+    if (!byId('outcomes-panel').hidden) result.push(['Repository outcomes', byId('outcomes-body').textContent])
+    return result
+  }
+  function exportSummary(format) {
+    var text = formatSummary(summaryRows(), format)
+    download(new Blob([text], { type: format === 'csv' ? 'text/csv;charset=utf-8' : 'text/markdown;charset=utf-8' }), 'agent-outcomes-summary.' + format)
+  }
+  function cardText() { return new XMLSerializer().serializeToString(byId('card').cloneNode(true)) }
+  function saveSvg() { download(new Blob([cardText()], { type: 'image/svg+xml' }), 'agent-outcomes-card.svg') }
   function savePng() {
     var img = new Image()
     img.onload = function () {
-      try { var c = document.createElement('canvas'); c.width = 1200; c.height = 630; c.getContext('2d').drawImage(img, 0, 0); c.toBlob(function (b) { b ? download(b, 'ponytail-card.png') : saveSvg() }) } catch (e) { saveSvg() }
+      try { var c = document.createElement('canvas'); c.width = 1200; c.height = 630; c.getContext('2d').drawImage(img, 0, 0); c.toBlob(function (b) { b ? download(b, 'agent-outcomes-card.png') : saveSvg() }) } catch (e) { saveSvg() }
     }
     img.onerror = saveSvg
     img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(cardText())
@@ -698,6 +827,8 @@ const APP = `(function () {
   byId('share-close').addEventListener('click', function () { byId('share-dialog').close() })
   byId('save-png').addEventListener('click', savePng)
   byId('save-svg').addEventListener('click', saveSvg)
+  byId('export-md').addEventListener('click', function () { exportSummary('md') })
+  byId('export-csv').addEventListener('click', function () { exportSummary('csv') })
   var THEMES = ['dark', 'light', 'system']
   function applyTheme(choice) {
     document.documentElement.setAttribute('data-theme', choice)
@@ -727,7 +858,7 @@ const APP = `(function () {
 })()`
 
 // The share card stays dark in both themes: an image for X or LinkedIn, not part of the page's look.
-// The page fills its numbers and stream; the logo symbol joins it when the card is saved.
+// The page fills its numbers and stream.
 const SANS = "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
 const MONO = "'JetBrains Mono', ui-monospace, Menlo, monospace"
 const cardStat = (y: number, label: string, id: string) =>
@@ -736,12 +867,11 @@ const CARD = `<svg id="card" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120
 <defs>${PALETTE.map((c, i) => `<linearGradient id="cf${i}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${c}" stop-opacity=".95"/><stop offset="1" stop-color="${c}" stop-opacity=".55"/></linearGradient>`).join('')}<filter id="cglow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="12"/></filter><radialGradient id="chalo" cx=".62" cy=".8" r=".6"><stop offset="0" stop-color="#5fe08a" stop-opacity=".16"/><stop offset="1" stop-color="#5fe08a" stop-opacity="0"/></radialGradient></defs>
 <rect width="1200" height="630" fill="#070707"/><rect width="1200" height="630" fill="url(#chalo)"/>
 <g id="c-stream"></g><rect y="600" width="1200" height="30" fill="#070707"/>
-<use href="#pt-logo" x="72" y="62" width="48" height="55"/>
-<text x="134" y="98" font-family="${MONO}" font-size="28" font-weight="600" fill="#f3f2ee">ponytail</text>
+<text x="72" y="98" font-family="${MONO}" font-size="28" font-weight="600" fill="#f3f2ee">Agent Outcomes</text>
 <text id="c-scope" x="1128" y="98" text-anchor="end" font-size="20" fill="#8d8b84"></text>
 <text x="72" y="196" font-size="22" fill="#8d8b84">Agent time</text><text id="c-time" x="66" y="292" font-family="${MONO}" font-size="104" font-weight="600" letter-spacing="-5" fill="#f3f2ee"></text>
 ${cardStat(172, 'Known cost', 'c-cost')}${cardStat(228, 'Tokens', 'c-tokens')}${cardStat(284, 'Sessions', 'c-sessions')}
-<text x="72" y="621" font-family="${MONO}" font-size="15" fill="#5e5c55">measured in Claude Code</text><text x="1128" y="621" text-anchor="end" font-family="${MONO}" font-size="15" fill="#5fe08a">ponytail.dev</text></svg>`
+<text id="c-source" x="72" y="621" font-family="${MONO}" font-size="15" fill="#5e5c55">measured in Claude Code</text><text x="1128" y="621" text-anchor="end" font-family="${MONO}" font-size="15" fill="#5fe08a">Agent Outcomes</text></svg>`
 
 // JSON inside a script block: "<" is escaped so no name can close the block.
 const json = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
@@ -749,35 +879,35 @@ const json = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c').
 // Dark, light, system: CSS shows the icon of the current choice.
 const THEME_BUTTON = '<button type="button" class="theme" id="theme" data-choice="dark" aria-label="Theme: dark" title="Theme: dark"><svg class="i-system" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><svg class="i-light" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="i-dark" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>'
 
-// The tab icon: the same face, centred on a square canvas.
-const FAVICON = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="-78 0 1241 1241"><g fill="#1d1c1a">${LOGO_PATHS}</g></svg>`)}`
-
 const SEARCH_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'
 
-export function boardHtml(tasks: Task[], now: number, metadata = ''): string {
+export function boardHtml(tasks: Task[], now: number, metadata = '', footer = "Measured by ponytail's band in Claude Code. Cost is the API-priced cost Claude Code reports (/cost), not a bill. Subagent details never add to the saved total. Separate subagent prices are unavailable.", costLabel = 'Known cost', sourceLabel = 'measured in Claude Code', outcomes?: Outcomes): string {
   const seg = (attr: string, items: [string, string][], on: string) =>
-    items.map(([value, label]) => `<button type="button" data-${attr}="${value}"${value === on ? ' class="on"' : ''}>${label}</button>`).join('')
-  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ponytail board</title><link rel="icon" href="${FAVICON}"><style>${CSS}</style></head>
-<body><svg class="sprite" aria-hidden="true" focusable="false"><symbol id="pt-logo" viewBox="${LOGO_VIEWBOX}"><g fill="#1d1c1a">${LOGO_PATHS}</g></symbol></svg>
+    items.map(([value, label]) => `<button type="button" data-${attr}="${value}"${value === on ? ' class="on"' : ''}>${esc(label)}</button>`).join('')
+  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Outcomes</title><style>${CSS}</style></head>
+<body>
 <div class="app">
-<aside class="side"><div class="brand"><span class="logo"><svg viewBox="${LOGO_VIEWBOX}" aria-hidden="true"><use href="#pt-logo"/></svg></span>ponytail</div><div class="side-label">Projects</div><nav id="projects" aria-label="Projects and chats"></nav><div class="side-foot"><div class="foot-text">Local board<br>${esc(day(now))}</div><span class="foot-sep"></span>${THEME_BUTTON}</div></aside>
+<aside class="side"><div class="brand">Agent Outcomes</div><div class="side-label">Projects</div><nav id="projects" aria-label="Projects and chats"></nav><div class="side-foot"><div class="foot-text">Local board<br>${esc(day(now))}</div><span class="foot-sep"></span>${THEME_BUTTON}</div></aside>
 <main>
 <div class="top"><div><div class="crumb">Board / <b id="crumb"></b></div><h1 tabindex="-1" id="title"></h1><p id="subtitle"></p></div>
-<div class="actions"><div class="seg" role="group" aria-label="Period">${seg('period', [['7', '7d'], ['30', '30d'], ['90', '90d'], ['0', 'All']], '7')}</div><button type="button" class="btn" id="share">Share card</button></div></div>
+<div class="actions"><div class="seg" role="group" aria-label="Period">${seg('period', [['7', '7d'], ['30', '30d'], ['90', '90d'], ['0', 'All']], '7')}</div><button type="button" class="btn" id="export-md">Export Markdown</button><button type="button" class="btn" id="export-csv">Export CSV</button><button type="button" class="btn" id="share">Share card</button></div></div>
 <section class="kpis" id="kpis"></section>
 <section class="card chart-card"><div class="chart-head"><div><div class="label" id="chart-sub"></div><div class="big num" id="chart-total"></div></div>
-<div class="seg" role="group" aria-label="Metric">${seg('metric', [['time', 'Agent time'], ['cost', 'Cost'], ['tokens', 'Tokens']], 'time')}</div></div>
+<div class="seg" role="group" aria-label="Metric">${seg('metric', [['time', 'Agent time'], ['cost', costLabel === 'Known cost' ? 'Cost' : costLabel], ['tokens', 'Tokens']], 'time')}</div></div>
 <div class="chart-wrap"><svg id="stream" role="img" aria-label="Per project and day"></svg><div class="tip" id="tip" hidden></div></div><div class="legend" id="legend"></div></section>
+<section class="card usage" id="usage-panel" hidden><h3>Models and token usage</h3><div class="sub" id="usage-note"></div><div class="usage-totals" id="usage-totals"></div><div id="usage-models"></div></section>
+<section class="card usage" id="outcomes-panel" hidden><h3>Repository outcomes</h3><div id="outcomes-body"></div></section>
+<section class="card usage" id="hours-panel" hidden><h3>Session starts by weekday and hour</h3><div class="sub">Browser local time; counts session starts, not hourly model usage. Period selection uses the recorded session date.</div><div class="hours-wrap"><table class="hours" aria-label="Session starts by weekday and local hour"><thead><tr><th scope="col">Day</th>${Array.from({ length: 24 }, (_, i) => `<th scope="col">${String(i).padStart(2, '0')}</th>`).join('')}</tr></thead><tbody id="hours-body"></tbody></table></div></section>
 <div class="grid2">
 <section class="card list"><div class="list-head"><h3><span id="list-title">Threads</span><span class="n" id="count"></span></h3><label class="search">${SEARCH_ICON}<input id="q" type="search" placeholder="Search activity" aria-label="Search activity"></label></div>
-<div class="table-wrap"><table><thead><tr><th id="item">Thread</th><th class="r">Agent time</th><th class="r">Cost</th><th class="r">Tokens</th><th class="r">Turns</th><th>Tests</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th id="item">Thread</th><th class="r">Agent time</th><th class="r">${esc(costLabel === 'Known cost' ? 'Cost' : costLabel)}</th><th class="r">Tokens</th><th class="r">Turns</th><th>Tests</th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <section class="card heat"><h3>Activity</h3><div class="sub">Agent time per day, last 12 weeks</div><svg id="heat" role="img" aria-label="Agent time per day, last 12 weeks"></svg>
 <div class="heroes"><div><div class="hero-label"><i style="color:#5fe08a">✦</i>Active days</div><div class="hero-value num" id="h-active"></div><div class="hero-sub" id="h-active-sub"></div></div>
 <div><div class="hero-label"><i style="color:#ffd166">◆</i>Streak</div><div class="hero-value num" id="h-streak"></div><div class="hero-sub" id="h-streak-sub"></div></div></div><div id="facts"></div></section>
 </div>
-<footer>Measured by ponytail's band in Claude Code. Cost is the API-priced cost Claude Code reports (/cost), not a bill. Subagent details never add to the saved total. Separate subagent prices are unavailable.</footer>
+<footer>${esc(footer)}</footer>
 </main></div>
 <dialog id="share-dialog"><div class="dlg-head"><b>Share card</b><div class="dlg-actions"><button type="button" class="btn" id="save-png">Save PNG</button><button type="button" class="btn" id="save-svg">Save SVG</button><button type="button" class="btn" id="share-close">Close</button></div></div><div class="dlg-body">${CARD}</div></dialog>
-<script type="application/json" id="board-data">${json({ now, tasks: threads(tasks, metadata) })}</script>
+<script type="application/json" id="board-data">${json({ now, tasks: threads(tasks, metadata), costLabel, sourceLabel, outcomes })}</script>
 <script>${APP}</script></body></html>`
 }

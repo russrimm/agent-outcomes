@@ -90,6 +90,7 @@ print(json.dumps({'skills': ctx.skills, 'hooks': ctx.hooks, 'commands': ctx.comm
   assert.deepEqual(data.skills.map(([name]) => name).sort(), [
     'ponytail',
     'ponytail-audit',
+    'ponytail-board',
     'ponytail-debt',
     'ponytail-gain',
     'ponytail-help',

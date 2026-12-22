@@ -15,6 +15,7 @@ provides_commands:
   - ponytail-task-to-pr
 provides_skills:
   - ponytail
+  - ponytail-board
   - ponytail-review
   - ponytail-audit
   - ponytail-debt

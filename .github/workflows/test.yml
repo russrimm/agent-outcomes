@@ -35,6 +35,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Run Agent Outcomes dashboard tests
+        run: npm run test:dashboard
+
       - name: Run benchmark selftest
         run: python3 benchmarks/agentic/run.py --selftest
 
@@ -47,4 +50,9 @@ jobs:
           node-version: '22'
       - run: node --test tests/hooks-windows.test.js
       - run: node --test tests/config-atomic-write.test.js
+      - run: npm run test:dashboard
+      - run: npm ci
+      - run: npm run test:plugin
+        env:
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
 

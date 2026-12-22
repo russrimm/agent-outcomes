@@ -14,6 +14,7 @@ test('root npm test covers bundled subprojects', () => {
 });
 
 test('publishing gates OIDC access on tests and pins executable dependencies', () => {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   const publish = fs.readFileSync(path.join(root, '.github', 'workflows', 'publish.yml'), 'utf8').replace(/\r\n/g, '\n');
   const ci = fs.readFileSync(path.join(root, '.github', 'workflows', 'test.yml'), 'utf8').replace(/\r\n/g, '\n');
 
@@ -21,6 +22,8 @@ test('publishing gates OIDC access on tests and pins executable dependencies', (
   assert.doesNotMatch(ci, /^    tags:/m, 'tag tests are run by the publishing workflow');
   assert.match(publish, /^  test:\n    uses: \.\/\.github\/workflows\/test\.yml$/m);
   assert.match(publish, /^  publish:\n    needs: test$/m);
+  assert.equal(packageJson.private, true);
+  assert.match(publish, /^    if: github\.repository == 'DietrichGebert\/ponytail'$/m);
   assert.match(publish, /^permissions:\n  contents: read\n\n/m);
   assert.match(publish, /^    permissions:\n      contents: read\n      id-token: write$/m);
   assert.equal((publish.match(/^\s*id-token:/gm) || []).length, 1);

@@ -21,6 +21,15 @@ ponytail-*.gif
 # Claude Code local settings (machine-specific permission grants)
 .claude/settings.local.json
 
+# Generated local dashboards and exports may contain private session information.
+copilot-board.html
+agent-outcomes-summary.md
+agent-outcomes-summary.csv
+agent-outcomes-card.png
+agent-outcomes-card.svg
+.copilot/session-store.db*
+.copilot/session-state/
+
 # agentic benchmark workspaces (agent output, kept locally for inspection)
 benchmarks/agentic/runs/
 benchmarks/agentic/fixtures/
