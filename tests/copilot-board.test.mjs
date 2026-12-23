@@ -1,10 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { readHistory, readOutcomes, copilotBoard, recentTests, testSummary } from '../scripts/copilot-board.mjs'
 import { fmtTokens, formatSummary, sessionStartHours } from '../hooks/band/board.ts'
@@ -28,7 +28,7 @@ test('exports summaries safely as Markdown and CSV', () => {
 })
 
 test('imports only outcome counts from a local ledger snapshot', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'ponytail-outcomes-'))
+  const dir = mkdtempSync(path.join(tmpdir(), 'agent-outcomes-ledger-'))
   const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${path.join(dir, 'no-hooks')}`, ...args], { stdio: 'pipe' })
   try {
     git('init', '-q')
@@ -43,13 +43,41 @@ test('imports only outcome counts from a local ledger snapshot', () => {
     assert.doesNotMatch(JSON.stringify(data), /private/)
     assert.match(copilotBoard({ tasks: [], metadata: {}, omitted: 0, outcomes: data }), /Repository outcomes/)
     assert.throws(() => readOutcomes(dir, 'missing-ref'))
+    const home = path.join(dir, 'home')
+    mkdirSync(path.join(home, '.copilot'), { recursive: true })
+    const db = new DatabaseSync(path.join(home, '.copilot', 'session-store.db'))
+    db.exec(`
+      CREATE TABLE sessions (id TEXT, created_at TEXT, repository TEXT, cwd TEXT, summary TEXT);
+      CREATE TABLE turns (session_id TEXT);
+      CREATE TABLE assistant_usage_events (session_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, duration_ms INTEGER, total_nano_aiu INTEGER);
+      INSERT INTO sessions VALUES ('12345678-1234-1234-1234-123456789abc', '2026-12-02T10:00:00Z', 'owner/repo', NULL, 'Example');
+      INSERT INTO assistant_usage_events VALUES ('12345678-1234-1234-1234-123456789abc', 'model-a', 1, 1, 0, 0, 1, 1);
+    `)
+    db.close()
+    const env = { ...process.env, HOME: home, USERPROFILE: home }
+    for (const key of ['AGENT_OUTCOMES_REPO', 'AGENT_OUTCOMES_REF', 'PONYTAIL_OUTCOMES_REPO', 'PONYTAIL_OUTCOMES_REF']) delete env[key]
+    const run = variables => spawnSync(process.execPath, [
+      '--experimental-strip-types', fileURLToPath(new URL('../scripts/copilot-board.mjs', import.meta.url)),
+    ], { env: { ...env, ...variables }, encoding: 'utf8' })
+    const output = path.join(home, '.config', 'agent-outcomes', 'copilot-board.html')
+    const modern = run({ AGENT_OUTCOMES_REPO: dir, AGENT_OUTCOMES_REF: 'HEAD', PONYTAIL_OUTCOMES_REPO: 'invalid', PONYTAIL_OUTCOMES_REF: 'invalid' })
+    assert.equal(modern.status, 0, modern.stderr)
+    assert.doesNotMatch(modern.stderr, /deprecated/)
+    assert.match(readFileSync(output, 'utf8'), /"commits":1,"merged":1,"releases":0/)
+    const legacy = run({ PONYTAIL_OUTCOMES_REPO: dir, PONYTAIL_OUTCOMES_REF: 'HEAD' })
+    assert.equal(legacy.status, 0, legacy.stderr)
+    assert.match(legacy.stderr, /deprecated/)
+    assert.match(readFileSync(output, 'utf8'), /"commits":1,"merged":1,"releases":0/)
+    const disabled = run({ AGENT_OUTCOMES_REPO: '', PONYTAIL_OUTCOMES_REPO: 'invalid' })
+    assert.equal(disabled.status, 0, disabled.stderr)
+    assert.doesNotMatch(disabled.stderr, /deprecated/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
 test('builds a board from recorded usage and known test results', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'ponytail-copilot-'))
+  const dir = mkdtempSync(path.join(tmpdir(), 'agent-outcomes-copilot-'))
   const file = path.join(dir, 'history.db')
   try {
     const db = new DatabaseSync(file)
@@ -96,7 +124,7 @@ test('builds a board from recorded usage and known test results', () => {
     const copilotDir = path.join(dir, '.copilot')
     mkdirSync(copilotDir)
     copyFileSync(file, path.join(copilotDir, 'session-store.db'))
-    const { PONYTAIL_OUTCOMES_REPO, PONYTAIL_OUTCOMES_REF, ...env } = process.env
+    const { PONYTAIL_OUTCOMES_REPO, PONYTAIL_OUTCOMES_REF, AGENT_OUTCOMES_REPO, AGENT_OUTCOMES_REF, ...env } = process.env
     const stdout = execFileSync(process.execPath, [
       '--experimental-strip-types', fileURLToPath(new URL('../scripts/copilot-board.mjs', import.meta.url)),
     ], { env: { ...env, HOME: dir, USERPROFILE: dir }, encoding: 'utf8' })

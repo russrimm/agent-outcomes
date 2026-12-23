@@ -838,12 +838,12 @@ const APP = `(function () {
     b.title = 'Theme: ' + choice
   }
   var saved = 'dark'
-  try { saved = localStorage.getItem('ponytail-board-theme') || 'dark' } catch (e) {}
+  try { saved = localStorage.getItem('agent-outcomes-theme') || localStorage.getItem('ponytail-board-theme') || 'dark' } catch (e) {}
   applyTheme(THEMES.indexOf(saved) >= 0 ? saved : 'dark')
   byId('theme').addEventListener('click', function () {
     var next = THEMES[(THEMES.indexOf(byId('theme').getAttribute('data-choice')) + 1) % THEMES.length]
     applyTheme(next)
-    try { localStorage.setItem('ponytail-board-theme', next) } catch (e) {}
+    try { localStorage.setItem('agent-outcomes-theme', next) } catch (e) {}
   })
 
   var tree = (${navigation.toString()})(D.tasks)

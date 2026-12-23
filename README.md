@@ -54,16 +54,18 @@ node --experimental-strip-types scripts\copilot-board.mjs
 
 Open the printed file in a browser or the GitHub Copilot app's browser panel. Run the command again and refresh the page to update the snapshot. The default output is `~/.config/agent-outcomes/copilot-board.html`. An older board at the previous location is not updated or removed.
 
+The included dashboard skill is named `agent-outcomes`; `ponytail-board` remains available as a compatibility alias.
+
 ### Add repository outcomes (optional)
 
 In PowerShell, point to your local ProjectStatusPromoter checkout before generating the board:
 
 ```powershell
-$env:PONYTAIL_OUTCOMES_REPO = 'C:\path\to\ProjectStatusPromoter'
+$env:AGENT_OUTCOMES_REPO = 'C:\path\to\ProjectStatusPromoter'
 node --experimental-strip-types scripts\copilot-board.mjs
 ```
 
-The default ref is `origin/data`. Set `PONYTAIL_OUTCOMES_REF` to another **existing local ref** if needed. The dashboard reads aggregate counts and coverage, not commit messages or pull request titles. Outcome dates follow the source ledger; the session-start matrix uses browser-local time, while period filtering uses the recorded session date.
+The default ref is `origin/data`. Set `AGENT_OUTCOMES_REF` to another **existing local ref** if needed. The previous `PONYTAIL_OUTCOMES_REPO` and `PONYTAIL_OUTCOMES_REF` names remain supported with a deprecation warning; the new names take precedence. The dashboard reads aggregate counts and coverage, not commit messages or pull request titles. Outcome dates follow the source ledger; the session-start matrix uses browser-local time, while period filtering uses the recorded session date.
 
 See [installation and data details](INSTALL.md#agent-outcomes-local-copilot-board) for more information.
 

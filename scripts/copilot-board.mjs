@@ -197,8 +197,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const output = path.join(homedir(), '.config', 'agent-outcomes', 'copilot-board.html')
   try {
     const history = readHistory(file)
-    if (process.env.PONYTAIL_OUTCOMES_REPO) {
-      history.outcomes = readOutcomes(process.env.PONYTAIL_OUTCOMES_REPO, process.env.PONYTAIL_OUTCOMES_REF || 'origin/data')
+    const repo = process.env.AGENT_OUTCOMES_REPO ?? process.env.PONYTAIL_OUTCOMES_REPO
+    const ref = process.env.AGENT_OUTCOMES_REF ?? process.env.PONYTAIL_OUTCOMES_REF
+    if (repo) {
+      if ((process.env.AGENT_OUTCOMES_REPO === undefined && process.env.PONYTAIL_OUTCOMES_REPO) ||
+          (process.env.AGENT_OUTCOMES_REF === undefined && process.env.PONYTAIL_OUTCOMES_REF)) {
+        console.warn('PONYTAIL_OUTCOMES_REPO and PONYTAIL_OUTCOMES_REF are deprecated; use AGENT_OUTCOMES_REPO and AGENT_OUTCOMES_REF.')
+      }
+      history.outcomes = readOutcomes(repo, ref || 'origin/data')
       const projects = new Set(history.tasks.map(task => task.project.toLowerCase()))
       history.outcomes.projects = history.outcomes.projects.filter(item => projects.has(item.project.toLowerCase()))
     }
