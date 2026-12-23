@@ -52,7 +52,7 @@ From this checkout:
 node --experimental-strip-types scripts\copilot-board.mjs
 ```
 
-Open the printed file in a browser or the GitHub Copilot app's browser panel. Run the command again and refresh the page to update the snapshot. The default output is `~/.config/ponytail/copilot-board.html`; the inherited path remains for compatibility.
+Open the printed file in a browser or the GitHub Copilot app's browser panel. Run the command again and refresh the page to update the snapshot. The default output is `~/.config/agent-outcomes/copilot-board.html`. An older board at the previous location is not updated or removed.
 
 ### Add repository outcomes (optional)
 

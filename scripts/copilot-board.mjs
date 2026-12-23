@@ -194,7 +194,7 @@ export function copilotBoard(history, now = Date.now()) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const file = path.join(homedir(), '.copilot', 'session-store.db')
-  const output = path.join(homedir(), '.config', 'ponytail', 'copilot-board.html')
+  const output = path.join(homedir(), '.config', 'agent-outcomes', 'copilot-board.html')
   try {
     const history = readHistory(file)
     if (process.env.PONYTAIL_OUTCOMES_REPO) {

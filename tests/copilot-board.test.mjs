@@ -1,10 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { readHistory, readOutcomes, copilotBoard, recentTests, testSummary } from '../scripts/copilot-board.mjs'
 import { fmtTokens, formatSummary, sessionStartHours } from '../hooks/band/board.ts'
 
@@ -92,6 +93,17 @@ test('builds a board from recorded usage and known test results', () => {
     assert.match(html, /measured in GitHub Copilot/)
     assert.doesNotMatch(html, /Measured by ponytail's band in Claude Code/)
     assert.doesNotMatch(html, /Fix <issue>/)
+    const copilotDir = path.join(dir, '.copilot')
+    mkdirSync(copilotDir)
+    copyFileSync(file, path.join(copilotDir, 'session-store.db'))
+    const { PONYTAIL_OUTCOMES_REPO, PONYTAIL_OUTCOMES_REF, ...env } = process.env
+    const stdout = execFileSync(process.execPath, [
+      '--experimental-strip-types', fileURLToPath(new URL('../scripts/copilot-board.mjs', import.meta.url)),
+    ], { env: { ...env, HOME: dir, USERPROFILE: dir }, encoding: 'utf8' })
+    const output = path.join(dir, '.config', 'agent-outcomes', 'copilot-board.html')
+    assert.ok(stdout.includes(`Created ${output} (`))
+    assert.ok(existsSync(output))
+    assert.equal(existsSync(path.join(dir, '.config', 'ponytail', 'copilot-board.html')), false)
     const invalid = new DatabaseSync(file)
     invalid.exec("INSERT INTO assistant_usage_events VALUES ('12345678-1234-1234-1234-123456789abc', 'model-a', 1, 5, NULL, 0, 60000, NULL)")
     invalid.close()
