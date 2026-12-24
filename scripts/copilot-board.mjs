@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { DatabaseSync } from 'node:sqlite'
 import { closeSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
@@ -72,73 +72,153 @@ export function recentTests(file) {
   }
 }
 
+const CREDIT = 100_000_000_000 // nano AIU per $1: one AI credit is $0.01
+const pad = n => String(n).padStart(2, '0')
+// Days and times are local, the same way the board builds its own day keys.
+export const localDay = ms => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
+const localStart = ms => { const d = new Date(ms); return `${localDay(ms)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` }
+// A sum that turns unknown (null) once one record is missing or negative.
+const known = (sum, value) => sum === null || !Number.isSafeInteger(value) || value < 0 ? null : sum + value
+const dollars = nano => Number.isSafeInteger(nano) ? nano / CREDIT : null
+const columns = (db, table) => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name))
+const rowsOf = statement => typeof statement.iterate === 'function' ? statement.iterate() : statement.all()
+const slashes = text => (text || '').replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '')
+const SCRATCH = /\/(?:session-state|node_modules|\.git|\.copilot)\//
+
+// Sessions without a GitHub repository still belong somewhere: chats together, worktrees with their repository.
+export function projectOf({ repository, cwd }, repos = new Map(), temp = slashes(tmpdir())) {
+  if (repository) return repository
+  const folder = slashes(cwd), lower = folder.toLowerCase()
+  if (lower.includes('/.copilot/chats/')) return 'Chats'
+  const worktree = /\/copilot-worktrees\/([^/]+)\//i.exec(folder + '/')?.[1]
+  const name = worktree ?? folder.split('/').pop()
+  if (repos.get(name.toLowerCase())) return repos.get(name.toLowerCase())
+  if (worktree) return worktree
+  if (lower.startsWith(temp.toLowerCase() + '/')) return 'Scratch folders'
+  return name || 'Unassigned'
+}
+
+// Run-length form of a set of minute numbers: [start, length, start, length, ...].
+export function runsOf(minutes) {
+  const runs = []
+  for (const minute of [...minutes].sort((a, b) => a - b)) {
+    if (runs.length && minute === runs.at(-2) + runs.at(-1)) runs[runs.length - 1]++
+    else runs.push(minute, 1)
+  }
+  return runs
+}
+
+const emptySlice = day => ({ day, ms: 0, tokens: 0, nano: 0, missing: 0, turns: 0, files: 0, first: Infinity, minutes: new Set(), models: new Map(), sources: new Map(), efforts: new Map() })
+const emptyModel = () => ({ calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, reasoning: 0, ttft: 0, ttftCount: 0 })
+const count = n => Number.isSafeInteger(n) && n >= 0
+function bump(map, name, e) {
+  let item = map.get(name)
+  if (!item) map.set(name, item = { calls: 0, tokens: 0, ms: 0, cost: 0 })
+  item.calls++; item.tokens += e.input_tokens + e.output_tokens; item.ms += e.duration_ms; item.cost = known(item.cost, e.total_nano_aiu)
+}
+const shares = map => [...map].map(([name, item]) => ({ name, calls: item.calls, tokens: item.tokens, ms: item.ms, cost: dollars(item.cost) }))
+
+// Usage is split by the local day each model request finished, so a thread that works for days shows on each of them.
 export function readHistory(file, logs = path.join(homedir(), '.copilot', 'session-state')) {
   const db = new DatabaseSync(file, { readOnly: true })
   try {
-    const rows = db.prepare(`
-      WITH usage AS (
-        SELECT session_id, SUM(input_tokens + output_tokens) AS tokens,
-               SUM(duration_ms) AS duration, SUM(total_nano_aiu) AS nano_aiu,
-               SUM(CASE WHEN total_nano_aiu IS NULL OR total_nano_aiu < 0 THEN 1 ELSE 0 END) AS missing_credits,
-               SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL OR duration_ms IS NULL
-                            OR input_tokens < 0 OR output_tokens < 0 OR duration_ms < 0 THEN 1 ELSE 0 END) AS invalid
-        FROM assistant_usage_events GROUP BY session_id
-      ), turn_counts AS (
-        SELECT session_id, COUNT(*) AS count FROM turns GROUP BY session_id
-      )
-      SELECT s.id, s.created_at, s.repository, s.cwd, s.summary,
-             u.tokens, u.duration, u.nano_aiu, u.missing_credits, u.invalid, COALESCE(t.count, 0) AS turns
-      FROM sessions s JOIN usage u ON u.session_id = s.id
-      LEFT JOIN turn_counts t ON t.session_id = s.id
-      ORDER BY s.created_at
-    `).all()
-    const omitted = db.prepare(`
-      SELECT COUNT(*) AS count FROM sessions s
-      WHERE NOT EXISTS (SELECT 1 FROM assistant_usage_events u WHERE u.session_id = s.id)
-    `).get().count
-    const models = new Map()
-    for (const row of db.prepare(`
-      SELECT session_id, model, COUNT(*) AS calls, SUM(input_tokens) AS input,
-             SUM(output_tokens) AS output,
-             CASE WHEN COUNT(cache_read_tokens) = COUNT(*) AND MIN(cache_read_tokens) >= 0
-                  THEN SUM(cache_read_tokens) END AS cache_read,
-             CASE WHEN COUNT(cache_write_tokens) = COUNT(*) AND MIN(cache_write_tokens) >= 0
-                  THEN SUM(cache_write_tokens) END AS cache_write,
-             CASE WHEN COUNT(total_nano_aiu) = COUNT(*) AND MIN(total_nano_aiu) >= 0
-                  THEN SUM(total_nano_aiu) END AS nano_aiu
-      FROM assistant_usage_events GROUP BY session_id, model
-    `).all()) {
-      if (![row.calls, row.input, row.output].every(value => Number.isSafeInteger(value) && value >= 0)) {
-        throw new Error(`Invalid model usage record for session ${row.session_id}`)
-      }
-      const entries = models.get(row.session_id) || []
-      entries.push({
-        name: row.model || 'Unknown model', calls: row.calls, input: row.input, output: row.output,
-        cacheRead: Number.isSafeInteger(row.cache_read) ? row.cache_read : null,
-        cacheWrite: Number.isSafeInteger(row.cache_write) ? row.cache_write : null,
-        cost: Number.isSafeInteger(row.nano_aiu) ? row.nano_aiu / 100_000_000_000 : null,
-      })
-      models.set(row.session_id, entries)
+    const sessions = db.prepare('SELECT id, created_at, repository, cwd, summary FROM sessions').all()
+    const repos = new Map()
+    for (const { repository } of sessions) {
+      if (!repository) continue
+      const name = repository.split('/').pop().toLowerCase()
+      // A name two repositories share is ambiguous, so it matches neither.
+      repos.set(name, repos.has(name) && repos.get(name) !== repository ? '' : repository)
     }
-    const tasks = rows.map(row => {
-      if (!row.id || !row.created_at || row.invalid || !Number.isSafeInteger(row.tokens) || row.tokens < 0 ||
-          !Number.isFinite(row.duration) || row.duration < 0 || !Number.isSafeInteger(row.turns)) {
-        throw new Error(`Invalid local usage record for session ${row.id}`)
+    const active = new Map(sessions.map(session => [session.id, { ...session, started: Date.parse(session.created_at), days: new Map(), seen: new Set(), untimed: false, firstEnd: Infinity }]))
+    const have = columns(db, 'assistant_usage_events')
+    const optional = ['created_at', 'initiator', 'reasoning_effort', 'reasoning_tokens', 'time_to_first_token_ms']
+      .map(name => have.has(name) ? name : `NULL AS ${name}`).join(', ')
+    const [hasSource, hasEffort] = [have.has('initiator'), have.has('reasoning_effort')]
+    const used = new Set()
+    for (const e of rowsOf(db.prepare(`
+      SELECT session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, total_nano_aiu, ${optional}
+      FROM assistant_usage_events ORDER BY rowid`))) {
+      const session = active.get(e.session_id)
+      if (!session) continue
+      if (!session.created_at || !Number.isFinite(session.started) || !count(e.input_tokens) || !count(e.output_tokens) ||
+          !Number.isFinite(e.duration_ms) || e.duration_ms < 0) {
+        throw new Error(`Invalid local usage record for session ${e.session_id}`)
       }
-      const project = row.repository || (row.cwd ? path.win32.basename(row.cwd.replace(/[\\/]+$/, '')) : '') || 'Unassigned'
-      const validId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(row.id)
-      return {
-        key: row.id, started: row.created_at, project, name: row.summary || 'Untitled session',
-        cost: row.missing_credits || !Number.isSafeInteger(row.nano_aiu) ? null : row.nano_aiu / 100_000_000_000,
-        turns: row.turns, agentMinutes: row.duration / 60000,
-        tokens: row.tokens, reuse: null, tests: validId ? recentTests(path.join(logs, row.id, 'events.jsonl')) : '', level: 'import', model: '',
-        usage: models.get(row.id),
+      used.add(session.id)
+      const end = Date.parse(e.created_at), timed = Number.isFinite(end)
+      const day = localDay(timed ? end : session.started)
+      let slice = session.days.get(day)
+      if (!slice) session.days.set(day, slice = emptySlice(day))
+      slice.ms += e.duration_ms; slice.tokens += e.input_tokens + e.output_tokens
+      if (count(e.total_nano_aiu)) slice.nano += e.total_nano_aiu; else slice.missing++
+      if (timed) {
+        slice.first = Math.min(slice.first, end); session.firstEnd = Math.min(session.firstEnd, end)
+        for (let minute = Math.floor((end - e.duration_ms) / 60000); minute <= Math.floor(end / 60000); minute++) slice.minutes.add(minute)
+      } else session.untimed = true
+      const name = e.model || 'Unknown model'
+      let model = slice.models.get(name)
+      if (!model) slice.models.set(name, model = emptyModel())
+      model.calls++; model.input += e.input_tokens; model.output += e.output_tokens
+      model.cacheRead = known(model.cacheRead, e.cache_read_tokens); model.cacheWrite = known(model.cacheWrite, e.cache_write_tokens)
+      model.cost = known(model.cost, e.total_nano_aiu)
+      if (e.reasoning_tokens > 0) model.reasoning += e.reasoning_tokens
+      if (Number.isFinite(e.time_to_first_token_ms) && e.time_to_first_token_ms >= 0) { model.ttft += e.time_to_first_token_ms; model.ttftCount++ }
+      if (hasSource) bump(slice.sources, e.initiator || '', e)
+      if (hasEffort) bump(slice.efforts, e.reasoning_effort || '', e)
+    }
+    for (const session of active.values()) session.order = [...session.days.keys()].sort()
+    // Turns and files carry only a timestamp: they land on the day of that date, or the next day the session worked.
+    const place = (session, stamp) => {
+      const day = Number.isFinite(stamp) ? localDay(stamp) : ''
+      return session.days.get(session.order.find(key => key >= day) ?? session.order.at(-1))
+    }
+    const turnColumns = columns(db, 'turns')
+    for (const turn of rowsOf(db.prepare(`SELECT session_id, ${turnColumns.has('timestamp') ? 'timestamp' : 'NULL AS timestamp'} FROM turns ORDER BY rowid`))) {
+      if (used.has(turn.session_id)) place(active.get(turn.session_id), Date.parse(turn.timestamp)).turns++
+    }
+    const fileColumns = columns(db, 'session_files'), hasFiles = fileColumns.has('file_path')
+    if (hasFiles) {
+      const temp = slashes(tmpdir()).toLowerCase() + '/'
+      for (const item of rowsOf(db.prepare(`SELECT session_id, file_path, ${fileColumns.has('first_seen_at') ? 'first_seen_at' : 'NULL AS first_seen_at'} FROM session_files ORDER BY rowid`))) {
+        const normalized = slashes(item.file_path).toLowerCase()
+        if (!used.has(item.session_id) || SCRATCH.test(normalized + '/') || normalized.startsWith(temp) || active.get(item.session_id).seen.has(normalized)) continue
+        active.get(item.session_id).seen.add(normalized)
+        place(active.get(item.session_id), Date.parse(item.first_seen_at)).files++
       }
-    })
+    }
+    const tasks = []
+    for (const session of active.values()) {
+      if (!used.has(session.id)) continue
+      const raw = session.order.map(key => session.days.get(key))
+      const sum = field => raw.reduce((n, slice) => n + slice[field], 0)
+      const days = raw.map(slice => ({
+        day: slice.day, ...(Number.isFinite(slice.first) && { h: new Date(slice.first).getHours() }),
+        agentMinutes: slice.ms / 60000, tokens: slice.tokens, cost: slice.missing ? null : dollars(slice.nano), turns: slice.turns,
+        ...(hasFiles && { files: slice.files }),
+        usage: [...slice.models].map(([name, model]) => ({
+          name, calls: model.calls, input: model.input, output: model.output, cacheRead: model.cacheRead, cacheWrite: model.cacheWrite,
+          ...(have.has('reasoning_tokens') && { reasoning: model.reasoning }), cost: dollars(model.cost),
+          ...(model.ttftCount && { ttft: model.ttft, ttftCount: model.ttftCount }),
+        })),
+        ...(have.has('initiator') && { src: shares(slice.sources) }),
+        ...(have.has('reasoning_effort') && { effort: shares(slice.efforts) }),
+        ...(!session.untimed && { runs: runsOf(slice.minutes) }),
+      }))
+      const validId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(session.id)
+      tasks.push({
+        key: session.id, started: localStart(Math.min(session.started, session.firstEnd)), project: projectOf(session, repos),
+        name: session.summary || 'Untitled session', cost: sum('missing') ? null : dollars(sum('nano')), turns: sum('turns'),
+        agentMinutes: sum('ms') / 60000, tokens: sum('tokens'), reuse: null,
+        tests: validId ? recentTests(path.join(logs, session.id, 'events.jsonl')) : '', level: 'import', model: '',
+        ...(hasFiles && { files: sum('files') }), days,
+      })
+    }
+    tasks.sort((a, b) => a.started.localeCompare(b.started))
     const metadata = Object.fromEntries(tasks.map(task => [task.key, {
       kind: 'chat', project: task.project, title: task.name,
     }]))
-    return { tasks, metadata, omitted }
+    return { tasks, metadata, omitted: sessions.length - tasks.length }
   } finally {
     db.close()
   }
@@ -181,12 +261,22 @@ export function readOutcomes(repo, ref = 'origin/data') {
   return { projects, collectedAt: state.lastCollectedAt || null }
 }
 
+// Opt-in (--fetch): the board otherwise only reads refs already on disk.
+export function fetchRef(repo, ref) {
+  const slash = ref.indexOf('/')
+  if (slash < 1) throw new Error(`${ref} is not a remote-tracking ref such as origin/data`)
+  execFileSync('git', ['-C', repo, 'fetch', '--quiet', ref.slice(0, slash), ref.slice(slash + 1)], {
+    stdio: 'pipe', timeout: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  })
+}
+
 export function copilotBoard(history, now = Date.now()) {
   const footer = `Local GitHub Copilot history: ${history.omitted} sessions without usage records omitted. ` +
-    'Tokens are input plus output. Cache reads and writes are included in input and must not be added again. ' +
-    'Model request counts include subagent calls. Agent time is summed model-request duration, ' +
-    'including parallel requests, attributed to the session start date. Known credit value converts 1 AI credit to $0.01; ' +
-    'it is not a bill and may include plan credits. Missing credit records are excluded. Test results are the latest ' +
+    'Tokens are input plus output. Cache reads and writes are included in input and must not be added again; reasoning tokens are shown separately and are not added to totals. ' +
+    'Model request counts include subagent calls. Usage is attributed to the local day each model request finished, using the time zone of the machine that generated this board. ' +
+    'Agent time is summed model-request duration, so parallel requests add up. Active time counts each minute in which at least one request was running. ' +
+    'Known credit value converts 1 AI credit to $0.01; it is not a bill and may include plan credits. Days with missing credit records are excluded, and a thread or total that leaves some out is marked +. ' +
+    'Files touched counts distinct files the agent edited or created outside scratch folders, including generated ones. Test results are the latest ' +
     'recognizable test summary in the last MiB of each local session log, not a guarantee of current code status; missing results are unknown. ' +
     'Turns count locally recorded turns, which may be incomplete. This snapshot contains session titles and project names; refresh it to update.'
   return boardHtml(history.tasks, now, JSON.stringify(history.metadata), footer, 'Known credit value', 'measured in GitHub Copilot', history.outcomes)
@@ -199,12 +289,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const history = readHistory(file)
     const repo = process.env.AGENT_OUTCOMES_REPO ?? process.env.PONYTAIL_OUTCOMES_REPO
     const ref = process.env.AGENT_OUTCOMES_REF ?? process.env.PONYTAIL_OUTCOMES_REF
+    const fetching = process.argv.includes('--fetch')
+    if (fetching && !repo) console.warn('--fetch has no effect without AGENT_OUTCOMES_REPO.')
     if (repo) {
       if ((process.env.AGENT_OUTCOMES_REPO === undefined && process.env.PONYTAIL_OUTCOMES_REPO) ||
           (process.env.AGENT_OUTCOMES_REF === undefined && process.env.PONYTAIL_OUTCOMES_REF)) {
         console.warn('PONYTAIL_OUTCOMES_REPO and PONYTAIL_OUTCOMES_REF are deprecated; use AGENT_OUTCOMES_REPO and AGENT_OUTCOMES_REF.')
       }
+      let fetched = false
+      if (fetching) {
+        try { fetchRef(repo, ref || 'origin/data'); fetched = true } catch (error) {
+          console.warn(`Could not fetch ${ref || 'origin/data'}; using the snapshot already on disk: ${String(error.stderr || error.message).trim()}`)
+        }
+      }
       history.outcomes = readOutcomes(repo, ref || 'origin/data')
+      if (fetched) history.outcomes.fetched = true
       const projects = new Set(history.tasks.map(task => task.project.toLowerCase()))
       history.outcomes.projects = history.outcomes.projects.filter(item => projects.has(item.project.toLowerCase()))
     }

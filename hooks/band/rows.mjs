@@ -64,8 +64,9 @@ function taskReader(head) {
 // Resolve a legacy key only when its transcript and start time are unambiguous.
 function snapshots(tasks, known) {
   const short = new Map()
-  const session = key => key.replace(/-\d+$/, '')
   const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i
+  // A saved key is the session ID plus a counter (-1, -2). A bare UUID whose last group happens to be all digits has none.
+  const session = key => uuid.test(key) ? key : key.replace(/-\d+$/, '')
   const keys = new Set(tasks.map(t => t.key))
   const sessions = new Set(tasks.map(t => session(t.key)))
   const starts = new Map()

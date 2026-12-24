@@ -18,6 +18,11 @@ export const elapsed = (ms: number) => {
 export const fmtTokens = (n: number) =>
   n < 1000 ? `${n}` : n < 1e6 ? `${+(n / 1e3).toFixed(1)}k` : n < 1e9 ? `${+(n / 1e6).toFixed(1)}M` : `${+(n / 1e9).toFixed(1)}B`
 
+export type Usage = { name: string, calls: number, input: number, output: number, cacheRead: number | null, cacheWrite: number | null, reasoning?: number, cost: number | null, ttft?: number, ttftCount?: number }
+type Share = { name: string, calls: number, tokens: number, ms: number, cost: number | null }
+// One local day of a thread's activity. runs holds [start, length] pairs of minute numbers with a request running.
+export type Day = { day: string, h?: number, agentMinutes: number, tokens: number, cost: number | null, turns: number, files?: number, usage?: Usage[], src?: Share[], effort?: Share[], runs?: number[] }
+
 export type Task = {
   key: string
   started: string
@@ -31,10 +36,11 @@ export type Task = {
   tests: string
   level: string
   model: string
-  usage?: { name: string, calls: number, input: number, output: number, cacheRead: number | null, cacheWrite: number | null, cost: number | null }[]
+  files?: number
+  days?: Day[]
 }
 
-type Outcomes = { projects: { project: string, coverageFrom: string | null, collectedThrough: string | null, days: { day: string, commits: number, merged: number, releases: number }[] }[], collectedAt: string | null }
+type Outcomes = { projects: { project: string, coverageFrom: string | null, collectedThrough: string | null, days: { day: string, commits: number, merged: number, releases: number }[] }[], collectedAt: string | null, fetched?: boolean }
 
 export { parseCsv }
 
@@ -95,6 +101,114 @@ export function sessionStartHours(tasks: Pick<Task, 'started'>[]) {
     if (!Number.isNaN(date.getTime())) counts[date.getDay()][date.getHours()]++
   }
   return counts
+}
+
+// The helpers below are also embedded in the standalone board, so they only use their arguments and each other.
+
+// A row's days of activity. A row without day detail (the Claude Code ledger) counts on the day it started.
+export function daysOf(task: any): any[] {
+  return task.days || [{ day: task.started.slice(0, 10), h: +task.started.slice(11, 13), agentMinutes: task.agentMinutes, tokens: task.tokens, cost: task.cost, turns: task.turns }]
+}
+
+// The rows active on these days. A row with day detail comes back as a copy holding only those days and their sums,
+// so a thread that worked for a week counts on each day it worked, not only on the day it started.
+export function inDays(list: any[], keys: string[]): any[] {
+  const wanted = new Set(keys), out: any[] = []
+  for (const task of list) {
+    if (!task.days) {
+      if (wanted.has(task.started.slice(0, 10))) out.push(task)
+      continue
+    }
+    const hit = task.days.filter((d: any) => wanted.has(d.day))
+    if (!hit.length) continue
+    const sum = (field: string) => hit.reduce((n: number, d: any) => n + (d[field] || 0), 0)
+    const priced = hit.filter((d: any) => d.cost != null)
+    out.push(Object.assign(Object.create(task), {
+      base: task.base || task, days: hit, agentMinutes: sum('agentMinutes'), tokens: sum('tokens'), turns: sum('turns'), files: sum('files'),
+      // A day with no credit record is left out of the value and flagged, so a long thread keeps the value of its priced days.
+      cost: priced.length ? priced.reduce((n: number, d: any) => n + d.cost, 0) : null, partial: priced.length < hit.length,
+    }))
+  }
+  return out
+}
+
+// What pick returns for each day's record, added up per day of keys, in order.
+export function perDay(list: any[], keys: string[], pick: (record: any) => number): number[] {
+  const at = new Map(keys.map((key, i) => [key, i])), out = keys.map(() => 0)
+  for (const task of list) {
+    for (const d of daysOf(task)) {
+      const i = at.get(d.day)
+      if (i !== undefined) out[i] += pick(d)
+    }
+  }
+  return out
+}
+
+// Minutes in which a model request was running somewhere in these rows, each counted once however many ran at the
+// same time. Null when a day has no timestamps, because the total would then be too low.
+export function activeMinutes(rows: any[]): number | null {
+  const spans: number[][] = []
+  for (const row of rows) {
+    for (const d of daysOf(row)) {
+      if (!d.runs) return null
+      for (let i = 0; i < d.runs.length; i += 2) spans.push([d.runs[i], d.runs[i] + d.runs[i + 1]])
+    }
+  }
+  spans.sort((a, b) => a[0] - b[0])
+  let sum = 0, end = -Infinity
+  for (const [from, to] of spans) {
+    if (to > end) {
+      sum += to - Math.max(from, end)
+      end = to
+    }
+  }
+  return sum
+}
+
+// Minutes of running requests per weekday and local hour, each minute counted once; null when a day has no timestamps.
+export function activeHours(rows: any[]): number[][] | null {
+  const minutes = new Set<number>()
+  for (const row of rows) {
+    for (const d of daysOf(row)) {
+      if (!d.runs) return null
+      for (let i = 0; i < d.runs.length; i += 2) {
+        for (let m = d.runs[i]; m < d.runs[i] + d.runs[i + 1]; m++) minutes.add(m)
+      }
+    }
+  }
+  const counts = Array.from({ length: 7 }, () => Array(24).fill(0))
+  for (const m of minutes) {
+    const date = new Date(m * 60000)
+    counts[date.getDay()][date.getHours()]++
+  }
+  return counts
+}
+
+// A sum that is unknown (null) as soon as one record lacks the field.
+export function sumOf(items: any[], field: string): number | null {
+  return items.some(item => item[field] == null) ? null : items.reduce((n, item) => n + item[field], 0)
+}
+
+// Entries with the same name, in the order each name first appears.
+export function groupByName(entries: any[]): Map<string, any[]> {
+  const groups = new Map()
+  for (const entry of entries) {
+    const list = groups.get(entry.name)
+    if (list) list.push(entry)
+    else groups.set(entry.name, [entry])
+  }
+  return groups
+}
+
+// Totals per name, largest first, each with its share of the known credit value (of requests when none is known).
+export function mixRows(entries: any[]) {
+  const rows = Array.from(groupByName(entries), ([name, list]) => {
+    const priced = list.filter(item => item.cost != null)
+    return { name, calls: sumOf(list, 'calls') || 0, ms: sumOf(list, 'ms') || 0, cost: priced.reduce((n, item) => n + item.cost, 0), known: priced.length > 0, partial: priced.length < list.length }
+  })
+  const cost = rows.reduce((n, row) => n + row.cost, 0), calls = rows.reduce((n, row) => n + row.calls, 0)
+  return rows.map(row => ({ ...row, basis: cost > 0 ? 'credit value' : 'requests', share: cost > 0 ? row.cost / cost : calls ? row.calls / calls : 0 }))
+    .sort((a, b) => b.share - a.share)
 }
 
 export function formatSummary(rows: string[][], format: string) {
@@ -193,6 +307,15 @@ h1{margin:2px 0 0;font-size:26px;font-weight:650;letter-spacing:-.02em}.top p{ma
 .usage-total{min-width:120px}.usage-total .num{font-size:20px}
 .usage-model{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line)}
 .usage-model .name{overflow-wrap:anywhere}.usage-model .sub{margin:0;text-align:right}
+.mix{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 36px}
+.mix h4{margin:0 0 4px;font-size:12px;font-weight:400;color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+.mix-row{padding:10px 0;border-top:1px solid var(--line)}.mix-row .sub{margin:0}
+.mix-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.mix-head .name{overflow-wrap:anywhere}
+.mix-bar{height:4px;border-radius:2px;background:var(--track);margin:7px 0 5px;overflow:hidden}.mix-bar i{display:block;height:100%;border-radius:2px;background:linear-gradient(90deg,#2fd4c0,#5fe08a)}
+.sort{background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer}.sort:hover{color:var(--text)}
+th[aria-sort=descending] .sort::after{content:" ↓"}th[aria-sort=ascending] .sort::after{content:" ↑"}
+.sub.warn{color:var(--warn)}
+.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
 .list{padding:20px 0 6px;margin-bottom:14px;overflow:hidden}
 .list-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 22px 14px}
 h3{margin:0;font-size:15px;font-weight:600}h3 .n{color:var(--faint);font-weight:400;margin-left:4px}
@@ -229,7 +352,7 @@ dialog::backdrop{background:rgba(0,0,0,.55)}
 .dlg-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line)}
 .dlg-actions{display:flex;gap:8px}.dlg-body{padding:18px}.dlg-body svg{width:100%;height:auto;display:block;border-radius:12px}
 @media (max-width:1260px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (max-width:1100px){.grid2{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:1100px){.grid2,.mix{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:860px){.app{grid-template-columns:minmax(0,1fr)}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;border-bottom:1px solid var(--line)}
 .side-label,.foot-text,.foot-sep{display:none}.side-foot{margin:0 0 0 auto;padding:0;border:0}.brand{padding:2px 10px}#projects{order:3;max-height:34vh;overflow:auto;width:100%}#projects .side-label{display:block}
 main{padding:16px}.search{width:160px}.big{font-size:32px}}
@@ -249,7 +372,7 @@ td.num::before{display:block;content:attr(data-label);color:var(--muted);font:11
 const APP = `(function () {
   var D = JSON.parse(document.getElementById('board-data').textContent)
   var names = [], now = D.now, DAY = 86400000, NS = 'http://www.w3.org/2000/svg'
-  var state = { metric: 'time', q: '', period: 7, hidden: Object.create(null) }
+  var state = { metric: 'time', q: '', period: 7, hours: 'starts', hidden: Object.create(null), sort: { key: 'started', dir: -1 } }
   var opened = new Set()
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
   var PALETTE = ${JSON.stringify(PALETTE)}
@@ -267,6 +390,13 @@ const APP = `(function () {
   function time(ms) { var s = Math.round(ms / 1000); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + (s % 60) + 's' : dur(Math.round(s / 60)) }
   function tok(n) { return n === null ? 'Unknown' : n < 1000 ? String(Math.round(n)) : n < 1e6 ? +(n / 1e3).toFixed(1) + 'k' : n < 1e9 ? +(n / 1e6).toFixed(1) + 'M' : +(n / 1e9).toFixed(1) + 'B' }
   function money(n) { return n === null ? 'Unknown' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }
+  // A credit value, marked + when part of it had no credit record.
+  function worth(n, partial) { return money(n) + (n !== null && partial ? '+' : '') }
+  // The value of the entries that have one, marked + when others do not.
+  function entriesWorth(list) {
+    var priced = list.filter(function (e) { return e.cost != null })
+    return priced.length ? worth(priced.reduce(function (n, e) { return n + e.cost }, 0), priced.length < list.length) : 'Unknown'
+  }
   function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's') }
   function add(a, b) { return a + b }
   var METRICS = {
@@ -279,6 +409,14 @@ const APP = `(function () {
   var costSummary = ${costSummary.toString()}
   var sessionStartHours = ${sessionStartHours.toString()}
   var formatSummary = ${formatSummary.toString()}
+  var daysOf = ${daysOf.toString()}
+  var inDays = ${inDays.toString()}
+  var perDay = ${perDay.toString()}
+  var activeMinutes = ${activeMinutes.toString()}
+  var activeHours = ${activeHours.toString()}
+  var sumOf = ${sumOf.toString()}
+  var groupByName = ${groupByName.toString()}
+  var mixRows = ${mixRows.toString()}
   function metricTotal(list, metric) {
     if (metric === METRICS.sessions && isOverview()) return threadCount(list)
     if (state.node.kind === 'agent' && !state.node.rows.length) return null
@@ -299,8 +437,6 @@ const APP = `(function () {
     for (var i = 0; i < n; i++) { out.push(dayKey(date)); date.setDate(date.getDate() - 1) }
     return out.reverse()
   }
-  function inDays(list, keys) { return list.filter(function (t) { return keys.indexOf(t.started.slice(0, 10)) >= 0 }) }
-  function perDay(list, keys, pick) { return keys.map(function (k) { return total(list.filter(function (t) { return t.started.slice(0, 10) === k }), pick) }) }
   function avg(values, r) { return values.map(function (_, i) { var a = values.slice(Math.max(0, i - r), i + r + 1); return a.reduce(add, 0) / a.length }) }
   // Monotone cubic through the points (as d3's curveMonotoneX): flat at peaks and valleys, never past a point.
   function smooth(p) {
@@ -324,7 +460,7 @@ const APP = `(function () {
   }
   function blur(parent, id, sd) { svg('feGaussianBlur', { stdDeviation: sd }, svg('filter', { id: id, x: '-20%', y: '-50%', width: '140%', height: '200%' }, parent)) }
 
-  function threadCount(list) { return new Set(list.map(function (t) { return t.root || t })).size }
+  function threadCount(list) { return new Set(list.map(function (t) { return t.root || t.base || t })).size }
   function isOverview() { return state.node.kind === 'home' || state.node.kind === 'project' }
   function scope() { return state.node.rows }
   function select(item) {
@@ -337,7 +473,7 @@ const APP = `(function () {
 
   function sidebar() {
     var nav = byId('projects'), scroll = nav.scrollTop, focus = document.activeElement
-    var keys = days(span()), active = new Set(inDays(D.tasks, keys))
+    var keys = days(span()), active = new Set(inDays(D.tasks, keys).map(function (t) { return t.base || t }))
     nav.textContent = ''
     function visible(item) {
       if (item === tree.home || item === state.node || (item.kind === 'all' && item.rows.length)) return true
@@ -407,7 +543,7 @@ const APP = `(function () {
       : item.rows.length ? ' · Included in thread totals' : ' · No separate usage recorded'
     byId('subtitle').textContent = note
     byId('list-title').textContent = overview ? 'Threads' : item.kind === 'benchmarks' ? 'Benchmark series' : 'Activity'
-    byId('item').textContent = overview ? 'Thread' : item.kind === 'benchmarks' ? 'Series' : 'Activity'
+    byId('item').firstChild.textContent = overview ? 'Thread' : item.kind === 'benchmarks' ? 'Series' : 'Activity'
   }
 
 
@@ -426,6 +562,15 @@ const APP = `(function () {
     return s
   }
 
+  // The wall-clock counterpart of agent time: requests that ran in parallel are counted once.
+  function activeNote(rows) {
+    var minutes = activeMinutes(rows), agent = total(rows, METRICS.time.pick)
+    if (!minutes || !agent) return null
+    var ratio = agent / (minutes * 60000), note = h('div', 'kpi-note', time(minutes * 60000) + ' active' + (ratio >= 1.1 ? ' · ' + ratio.toFixed(1) + '× parallel' : ''))
+    note.title = 'Active time counts each minute in which at least one model request was running. Agent time adds up every request, so parallel requests and subagents add together.'
+    return note
+  }
+
   function kpis() {
     var list = scope(), n = span(), keys = days(n), wrap = byId('kpis'); wrap.textContent = ''
     var cur = inDays(list, keys), prev = state.period ? inDays(list, days(2 * n).slice(0, n)) : []
@@ -435,7 +580,10 @@ const APP = `(function () {
       if (v !== null && p > 0) { var pct = Math.round((v - p) / p * 100); value.append(h('span', 'delta ' + (pct >= 0 ? 'up' : 'down'), (pct >= 0 ? '↑' : '↓') + Math.abs(pct) + '%')) }
       var note = !state.period ? 'all time' : v !== null && p > 0 ? 'vs previous ' + n + ' days' : 'last ' + n + ' days'
       var series = M === METRICS.sessions && isOverview() ? keys.map(function (day) { return threadCount(inDays(list, [day])) }) : perDay(list, keys, M.pick)
-      card.append(h('div', 'kpi-label', M.label), value, h('div', 'kpi-note', note), sparkline(series, i, k))
+      card.append(h('div', 'kpi-label', M.label), value, h('div', 'kpi-note', note))
+      var active = M === METRICS.time && activeNote(cur)
+      if (active) card.append(active)
+      card.append(sparkline(series, i, k))
       wrap.append(card)
     })
   }
@@ -469,8 +617,7 @@ const APP = `(function () {
     }
     var dayHasPrice = new Map()
     if (M === METRICS.cost) cur.forEach(function (t) {
-      var day = t.started.slice(0, 10)
-      dayHasPrice.set(day, dayHasPrice.get(day) || t.cost !== null)
+      daysOf(t).forEach(function (d) { dayHasPrice.set(d.day, dayHasPrice.get(d.day) || d.cost !== null) })
     })
     var y = function (v) { return base - v / max * (base - top) }, acc = keys.map(function () { return 0 }), shapes = []
     layers.forEach(function (r, li) {
@@ -483,10 +630,12 @@ const APP = `(function () {
     svg('path', { d: last.top + 'L' + W + ',' + base + 'L0,' + base + 'Z', fill: '#5fe08a', filter: 'url(#sglow)', 'class': 'glow' }, box)
     shapes.forEach(function (s) { svg('path', { d: s.d, fill: s.fill }, box) })
     svg('path', { d: last.top, 'class': 'top-line', 'stroke-width': 1.2 }, box)
-    // One dot per session on the axis, at its hour of the day.
+    // One dot per thread and day on the axis, at the hour that day's first request finished.
     cur.forEach(function (t) {
-      var k = keys.indexOf(t.started.slice(0, 10)), hour = (+t.started.slice(11, 13) || 12) / 24
-      svg('circle', { cx: Math.min(W - 4, Math.max(4, x(k) + (hour - .5) * W / n)), cy: base + 22, r: 3.2, fill: colorOf(t.project) }, box)
+      daysOf(t).forEach(function (d) {
+        var k = keys.indexOf(d.day), hour = (d.h || 12) / 24
+        if (k >= 0) svg('circle', { cx: Math.min(W - 4, Math.max(4, x(k) + (hour - .5) * W / n)), cy: base + 22, r: 3.2, fill: colorOf(t.project) }, box)
+      })
     })
     var hover = svg('line', { y1: top - 12, y2: base, 'class': 'hover-line', visibility: 'hidden' }, box)
     box.onmousemove = function (e) {
@@ -504,7 +653,7 @@ const APP = `(function () {
     shown.forEach(function (p) {
       var b = h('button', 'chip'), d = h('span', 'dot'); b.type = 'button'; b.setAttribute('aria-pressed', String(!state.hidden[p])); d.style.setProperty('--c', colorOf(p))
       b.append(d, document.createTextNode(p), h('span', 'x', state.hidden[p] ? '+' : '×'))
-      b.addEventListener('click', function () { state.hidden[p] = !state.hidden[p]; chart(); usage(); outcomes(); hours(); card() })
+      b.addEventListener('click', function () { state.hidden[p] = !state.hidden[p]; chart(); usage(); mix(); outcomes(); hours(); card() })
       box.append(b)
     })
   }
@@ -530,8 +679,23 @@ const APP = `(function () {
     var model = rows.every(function (t) { return t.model === main.model }) ? main.model : ''
     return { name: item.label, node: item, project: main.project, started: first(rows), model: model,
       turns: total(rows, function (t) { return t.turns }), agentMinutes: total(rows, function (t) { return t.agentMinutes }),
-      tokens: total(rows, METRICS.tokens.pick), cost: costSummary(rows).total, tests: tests, level: main.level,
+      tokens: total(rows, METRICS.tokens.pick), cost: costSummary(rows).total, partial: rows.some(function (t) { return t.partial }), tests: tests, level: main.level,
+      files: total(rows, function (t) { return t.files || 0 }),
       snapshots: main.snapshots, runs: item.kind === 'batch' && rows.length, agents: agents.length ? agents : undefined }
+  }
+
+  // Unknown values (an unpriced thread) sort last in both directions; ties fall back to the newest first.
+  var SORT = {
+    started: function (t) { return t.started },
+    time: function (t) { return t.agentMinutes },
+    cost: function (t) { return t.cost },
+    tokens: function (t) { return t.tokens },
+    turns: function (t) { return t.turns }
+  }
+  function sortHeads() {
+    document.querySelectorAll('[data-sort]').forEach(function (b) {
+      b.parentNode.setAttribute('aria-sort', b.getAttribute('data-sort') === state.sort.key ? (state.sort.dir < 0 ? 'descending' : 'ascending') : 'none')
+    })
   }
 
   function table() {
@@ -559,7 +723,14 @@ const APP = `(function () {
       if (grouped) return matches(t.node)
       return t.node.label.toLowerCase().includes(q) || t.node.children.some(function (n) { return n.kind === 'agent' && matches(n) })
     })
-    list.sort(function (a, b) { return b.started.localeCompare(a.started) })
+    var pickSort = SORT[state.sort.key], dir = state.sort.dir
+    list.sort(function (a, b) {
+      var x = pickSort(a), y = pickSort(b)
+      if (x === y) return b.started.localeCompare(a.started)
+      if (x == null) return 1
+      if (y == null) return -1
+      return (x < y ? -1 : 1) * dir
+    })
     byId('count').textContent = String(list.length)
     if (!list.length) {
       var text = !D.tasks.length ? 'No sessions yet. The band records a session after its first turn.' : 'No activity in this period.'
@@ -573,6 +744,7 @@ const APP = `(function () {
       var tr = h('tr'), name = h('td', 'name'), bar = h('div', 'bar'), tests = h('td')
       var parts = [t.project, shortDate(t.started.slice(0, 10)) + ', ' + t.started.slice(11), t.model && modelName(t.model)]
       if (t.agents) parts.push(plural(t.agents.length, 'subagent'))
+      if (t.files) parts.push(plural(t.files, 'file'))
       if (t.runs) parts.push(plural(t.runs, 'run'))
       if (t.node && t.node.kind === 'child') parts.push('Subchat')
       var link = t.node && t.node !== state.node
@@ -588,7 +760,7 @@ const APP = `(function () {
       task.title = task.textContent; bar.style.setProperty('--c', colorOf(t.project)); bar.style.width = Math.max(4, t.agentMinutes / max * 100) + '%'
       name.append(task, h('div', 'sub', parts.filter(Boolean).join(' · ')), bar)
       tests.append(t.runs || !t.tests && t.level === 'import' ? h('span', 'sub', '–') : pill(t.tests))
-      tr.append(name, h('td', 'r num', time(t.agentMinutes * 60000)), h('td', 'r num', money(t.cost)), h('td', 'r num', tok(t.tokens)), h('td', 'r num', String(t.turns)), tests)
+      tr.append(name, h('td', 'r num', time(t.agentMinutes * 60000)), h('td', 'r num', worth(t.cost, t.partial)), h('td', 'r num', tok(t.tokens)), h('td', 'r num', String(t.turns)), tests)
       for (var i = 1; i < 5; i++) tr.cells[i].dataset.label = byId('item').parentNode.cells[i].textContent
       body.append(tr)
       if (t.snapshots) {
@@ -615,38 +787,65 @@ const APP = `(function () {
   }
 
   // The last 12 weeks as a honeycomb: a column per week, a row per weekday, the colour is the day's agent time.
+  // Reasoning is absent from older records, so it only counts where a record has it.
+  function reasoning(list) { return list.some(function (e) { return e.reasoning != null }) ? list.reduce(function (n, e) { return n + (e.reasoning || 0) }, 0) : null }
   function usage() {
     var panel = byId('usage-panel')
-    panel.hidden = !D.tasks.some(function (t) { return Array.isArray(t.usage) })
+    panel.hidden = !D.tasks.some(function (t) { return t.days })
     if (panel.hidden) return
     var rows = inDays(scope(), days(span())).filter(function (t) { return !state.hidden[t.project] })
-    var entries = rows.flatMap(function (t) { return t.usage || [] })
+    var entries = rows.flatMap(function (t) { return daysOf(t).flatMap(function (d) { return d.usage || [] }) })
     var totals = byId('usage-totals'), models = byId('usage-models'), note = byId('usage-note')
     totals.textContent = ''; models.textContent = ''
-    note.textContent = 'Cache reads and writes are included in input. Values reflect the selected scope and period.'
+    note.textContent = 'Cache reads and writes are included in input; reasoning is shown separately and not added to totals. A + marks a credit value that leaves out requests with no credit record. Values reflect the selected scope and period.'
     if (!entries.length) { models.append(h('div', 'sub', 'No model usage recorded for this selection.')); return }
-    if (rows.some(function (t) { return !Array.isArray(t.usage) })) note.textContent += ' Some sessions lack a model breakdown.'
-    function sum(items, field) {
-      return items.some(function (item) { return item[field] == null }) ? null
-        : items.reduce(function (n, item) { return n + item[field] }, 0)
-    }
-    ;[['Model requests', 'calls'], ['Input', 'input'], ['Output', 'output'], ['Cache reads', 'cacheRead'], ['Cache writes', 'cacheWrite']].forEach(function (item) {
-      var value = sum(entries, item[1]), box = h('div', 'usage-total')
-      box.append(h('div', 'sub', item[0]), h('div', 'num', value === null ? 'Unknown' : item[1] === 'calls' ? value.toLocaleString('en-US') : tok(value)))
+    if (rows.some(function (t) { return daysOf(t).some(function (d) { return !Array.isArray(d.usage) }) })) note.textContent += ' Some sessions lack a model breakdown.'
+    var input = sumOf(entries, 'input'), cacheRead = sumOf(entries, 'cacheRead'), thought = reasoning(entries)
+    var items = [['Model requests', sumOf(entries, 'calls'), 'count'], ['Input', input], ['Output', sumOf(entries, 'output')]]
+    if (thought !== null) items.push(['Reasoning', thought])
+    items.push(['Cache reads', cacheRead], ['Cache writes', sumOf(entries, 'cacheWrite')])
+    if (cacheRead !== null && input) items.push(['Cache hit rate', cacheRead / input, 'percent'])
+    items.forEach(function (item) {
+      var value = item[1], box = h('div', 'usage-total')
+      box.append(h('div', 'sub', item[0]), h('div', 'num', value === null ? 'Unknown' : item[2] === 'count' ? value.toLocaleString('en-US') : item[2] === 'percent' ? (value * 100).toFixed(1) + '%' : tok(value)))
       totals.append(box)
     })
-    var grouped = new Map()
-    entries.forEach(function (entry) {
-      if (!grouped.has(entry.name)) grouped.set(entry.name, [])
-      grouped.get(entry.name).push(entry)
-    })
-    Array.from(grouped.entries()).sort(function (a, b) { return sum(b[1], 'calls') - sum(a[1], 'calls') }).forEach(function (item) {
-      var list = item[1], row = h('div', 'usage-model'), cost = sum(list, 'cost')
-      row.append(h('span', 'name', item[0]), h('span', 'sub', sum(list, 'calls').toLocaleString('en-US') + ' requests · ' +
-        tok(sum(list, 'input')) + ' input · ' + tok(sum(list, 'output')) + ' output · ' +
-        tok(sum(list, 'cacheRead')) + ' cache read · ' + tok(sum(list, 'cacheWrite')) + ' cache write · ' + money(cost) + ' credit value'))
+    Array.from(groupByName(entries)).sort(function (a, b) { return sumOf(b[1], 'calls') - sumOf(a[1], 'calls') }).forEach(function (item) {
+      var list = item[1], row = h('div', 'usage-model'), thought = reasoning(list)
+      var firsts = list.reduce(function (n, e) { return n + (e.ttftCount || 0) }, 0), wait = list.reduce(function (n, e) { return n + (e.ttft || 0) }, 0)
+      row.append(h('span', 'name', item[0]), h('span', 'sub', sumOf(list, 'calls').toLocaleString('en-US') + ' requests · ' +
+        tok(sumOf(list, 'input')) + ' input · ' + tok(sumOf(list, 'output')) + ' output · ' + (thought === null ? '' : tok(thought) + ' reasoning · ') +
+        tok(sumOf(list, 'cacheRead')) + ' cache read · ' + tok(sumOf(list, 'cacheWrite')) + ' cache write · ' + entriesWorth(list) + ' credit value' +
+        (firsts ? ' · ' + (wait / firsts / 1000).toFixed(1) + ' s to first token' : '')))
       models.append(row)
     })
+  }
+
+  var SOURCES = { user: 'Your prompts', agent: 'Main agent', 'sub-agent': 'Subagents', compaction: 'Context compaction' }
+  function sourceName(name) { return typeof SOURCES[name] === 'string' ? SOURCES[name] : name || 'Unknown' }
+  function effortName(name) { return name || 'Not recorded' }
+  function mixList(box, rows, label) {
+    box.textContent = ''
+    if (!rows.length) { box.append(h('div', 'sub', 'Not recorded for this selection.')); return }
+    rows.forEach(function (r) {
+      var row = h('div', 'mix-row'), head = h('div', 'mix-head'), bar = h('div', 'mix-bar'), fill = h('i')
+      fill.style.width = Math.max(1, Math.round(r.share * 100)) + '%'; bar.append(fill)
+      head.append(h('span', 'name', label(r.name)), h('span', 'num', r.known ? worth(r.cost, r.partial) : 'Unknown'))
+      row.append(head, bar, h('div', 'sub', r.calls.toLocaleString('en-US') + ' requests · ' + time(r.ms) + ' · ' + Math.round(r.share * 100) + '% of ' + r.basis))
+      box.append(row)
+    })
+  }
+  // Who started each model request, and the reasoning effort it ran at, for the selected scope and period.
+  function mix() {
+    var panel = byId('mix-panel')
+    panel.hidden = !D.tasks.some(function (t) { return t.days })
+    if (panel.hidden) return
+    var ds = inDays(scope(), days(span())).filter(function (t) { return !state.hidden[t.project] }).flatMap(daysOf)
+    var src = ds.flatMap(function (d) { return d.src || [] }), effort = ds.flatMap(function (d) { return d.effort || [] })
+    panel.hidden = !src.length && !effort.length
+    if (panel.hidden) return
+    mixList(byId('mix-src'), mixRows(src), sourceName)
+    mixList(byId('mix-effort'), mixRows(effort), effortName)
   }
 
   function outcomes() {
@@ -661,23 +860,36 @@ const APP = `(function () {
     var records = projects.flatMap(function (p) { return p.days.filter(function (d) { return keys.indexOf(d.day) >= 0 }) })
     var totals = ['commits', 'merged', 'releases'].map(function (key) { return records.reduce(function (n, d) { return n + d[key] }, 0) })
     var covered = projects.filter(function (p) { return p.coverageFrom && p.collectedThrough && p.coverageFrom <= keys[keys.length - 1] && p.collectedThrough >= keys[0] })
-    body.append(h('div', '', covered.length ? totals[0] + ' recorded commits · ' + totals[1] + ' merged PRs · ' + totals[2] + ' releases' : 'No matching data covers the selected period; try a longer period.'))
+    var behind = D.outcomes.collectedAt ? Math.floor((now - Date.parse(D.outcomes.collectedAt)) / DAY) : 0
+    body.append(h('div', '', covered.length ? totals[0] + ' recorded commits · ' + totals[1] + ' merged PRs · ' + totals[2] + ' releases' : 'No matching data covers the selected period; ' + (behind > 2 ? 'the snapshot is older than the board.' : 'try a longer period.')))
+    if (behind > 2) body.append(h('div', 'sub warn', 'This snapshot was collected ' + plural(behind, 'day') + ' before the board was generated. ' + (D.outcomes.fetched ? 'The data branch was fetched when the board was generated, so nothing newer has been published.' : 'Generate the board again with --fetch to update it.')))
     var ranges = projects.map(function (p) { return p.project + ': ' + (p.coverageFrom || 'unknown') + ' to ' + (p.collectedThrough || 'unknown') }).join('; ')
     body.append(h('div', 'sub', 'ProjectStatusPromoter local snapshot · collected ' + (D.outcomes.collectedAt || 'unknown') + ' · ' + projects.length + '/' + selected.size + ' projects matched · coverage: ' + (ranges || 'unknown') + '. Dates follow the source ledger. Counts are recorded events, potentially incomplete or stale; they do not imply Copilot caused the outcomes.'))
   }
 
+  // Minutes under an hour, then hours: a cell is only a few characters wide.
+  function shortSpan(minutes) { return minutes < 60 ? minutes + 'm' : (minutes < 600 ? (minutes / 60).toFixed(1) : Math.round(minutes / 60)) + 'h' }
   function hours() {
     var panel = byId('hours-panel'), body = byId('hours-body')
-    panel.hidden = !D.tasks.some(function (t) { return Array.isArray(t.usage) })
+    panel.hidden = !D.tasks.some(function (t) { return t.days })
     if (panel.hidden) return
-    var counts = sessionStartHours(inDays(scope(), days(span())).filter(function (t) { return !state.hidden[t.project] }))
-    var max = Math.max.apply(null, counts.flat().concat([0])), labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+    var keys = days(span()), inPeriod = new Set(keys), busy = state.hours === 'active'
+    var rows = inDays(scope(), keys).filter(function (t) { return !state.hidden[t.project] })
+    var counts = busy ? activeHours(rows) : sessionStartHours(rows.filter(function (t) { return inPeriod.has(t.started.slice(0, 10)) }))
+    byId('hours-title').textContent = busy ? 'Agent activity by weekday and hour' : 'Session starts by weekday and hour'
+    byId('hours-note').textContent = busy ? 'Browser local time; each cell is the time in which at least one model request was running, added up over the selected period.' : 'Browser local time; counts session starts in the selected period, not hourly model usage.'
     body.textContent = ''
+    if (!counts) {
+      var empty = h('tr'), cell = h('td', 'empty', 'Request timestamps are not recorded for this selection.')
+      cell.colSpan = 25; empty.append(cell); body.append(empty)
+      return
+    }
+    var max = Math.max.apply(null, counts.flat().concat([0])), labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
     counts.forEach(function (row, day) {
       var tr = h('tr'), th = h('th', '', labels[day]); th.scope = 'row'; tr.append(th)
       row.forEach(function (n, hour) {
-        var cell = h('td', '', n ? String(n) : '·')
-        cell.title = labels[day] + ' ' + two(hour) + ':00: ' + plural(n, 'session start')
+        var cell = h('td', '', n ? (busy ? shortSpan(n) : String(n)) : '·')
+        cell.title = labels[day] + ' ' + two(hour) + ':00: ' + (busy ? time(n * 60000) + ' active' : plural(n, 'session start'))
         if (n) cell.style.backgroundColor = heatColor(n / max)
         tr.append(cell)
       })
@@ -715,7 +927,10 @@ const APP = `(function () {
     byId('h-streak').textContent = plural(streak, 'day')
     byId('h-streak-sub').textContent = 'longest ' + plural(longest, 'day')
     var cur = inDays(list, days(span())), byDay = {}, best = null
-    cur.forEach(function (t) { var k = t.started.slice(0, 10); byDay[k] = (byDay[k] || 0) + t.agentMinutes; if (!best || t.agentMinutes > best.agentMinutes) best = t })
+    cur.forEach(function (t) {
+      daysOf(t).forEach(function (d) { byDay[d.day] = (byDay[d.day] || 0) + d.agentMinutes })
+      if (!best || t.agentMinutes > best.agentMinutes) best = t
+    })
     var busiest = Object.keys(byDay).sort(function (a, b) { return byDay[b] - byDay[a] })[0], facts = byId('facts'); facts.textContent = ''
     if (isOverview()) {
       var groups = new Set(cur.map(function (t) { return t.root.node })), range = days(span())
@@ -768,30 +983,36 @@ const APP = `(function () {
   }
   function render() {
     names = Array.from(new Set(inDays(scope(), days(span())).map(function (t) { return t.project })))
-    sidebar(); header(); kpis(); chart(); table(); usage(); outcomes(); hours(); heat(); card()
+    sidebar(); header(); kpis(); chart(); table(); usage(); mix(); outcomes(); hours(); heat(); card()
   }
 
   function download(blob, name) { var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click() }
   function summaryRows() {
     var keys = days(span()), rows = inDays(scope(), keys).filter(function (t) { return !state.hidden[t.project] })
+    var active = activeMinutes(rows), files = total(rows, function (t) { return t.files || 0 })
     var result = [
       ['Scope', byId('crumb').textContent],
       ['Period', keys[0] + ' to ' + keys[keys.length - 1]],
       [METRICS.sessions.label, String(metricTotal(rows, METRICS.sessions))],
-      ['Agent time', time(total(rows, METRICS.time.pick))],
-      [METRICS.cost.label, money(costSummary(rows).total)],
-      ['Tokens (input + output)', tok(metricTotal(rows, METRICS.tokens))],
-      ['Test summaries', rows.filter(function (t) { return t.tests }).map(function (t) { return t.tests }).join('; ') || 'Unknown'],
-      ['Notes', 'Local snapshot only. Test summaries may be stale or missing. Agent durations may overlap. Cost is not an invoice; missing credits are excluded. Cache counts are included in input.']
+      ['Agent time', time(total(rows, METRICS.time.pick))]
     ]
-    var models = new Map()
-    rows.forEach(function (t) { (t.usage || []).forEach(function (u) {
-      if (!models.has(u.name)) models.set(u.name, [])
-      models.get(u.name).push(u)
-    }) })
-    models.forEach(function (items, name) {
-      function sum(key) { return items.some(function (i) { return i[key] == null }) ? 'Unknown' : String(items.reduce(function (a, i) { return a + i[key] }, 0)) }
-      result.push(['Model ' + name, sum('calls') + ' requests; ' + sum('input') + ' input; ' + sum('output') + ' output; ' + sum('cacheRead') + ' cache read; ' + sum('cacheWrite') + ' cache write'])
+    if (active) result.push(['Active time', time(active * 60000)])
+    result.push([METRICS.cost.label, money(costSummary(rows).total)], ['Tokens (input + output)', tok(metricTotal(rows, METRICS.tokens))])
+    if (files) result.push(['Files touched', String(files)])
+    result.push(
+      ['Test summaries', rows.filter(function (t) { return t.tests }).map(function (t) { return t.tests }).join('; ') || 'Unknown'],
+      ['Notes', D.tasks.some(function (t) { return t.days })
+        ? 'Local snapshot only. Usage is attributed to the local day each request finished. Test summaries may be stale or missing. Agent durations may overlap; active time counts overlapping requests once. Cost is not an invoice; days with missing credits are excluded and a + marks a total that leaves some out. Cache counts are included in input; reasoning is not added to totals.'
+        : 'Local snapshot only. Test summaries may be stale or missing. Agent durations may overlap. Cost is not an invoice; missing credits are excluded. Cache counts are included in input.']
+    )
+    var ds = rows.flatMap(daysOf)
+    groupByName(ds.flatMap(function (d) { return d.usage || [] })).forEach(function (items, name) {
+      function sum(key) { var value = sumOf(items, key); return value === null ? 'Unknown' : String(value) }
+      var thought = reasoning(items)
+      result.push(['Model ' + name, sum('calls') + ' requests; ' + sum('input') + ' input; ' + sum('output') + ' output; ' + (thought === null ? '' : thought + ' reasoning; ') + sum('cacheRead') + ' cache read; ' + sum('cacheWrite') + ' cache write'])
+    })
+    ;[['Source ', ds.flatMap(function (d) { return d.src || [] }), sourceName], ['Reasoning effort ', ds.flatMap(function (d) { return d.effort || [] }), effortName]].forEach(function (group) {
+      mixRows(group[1]).forEach(function (r) { result.push([group[0] + group[2](r.name), r.calls + ' requests; ' + time(r.ms) + '; ' + (r.known ? money(r.cost) : 'Unknown') + ' credit value']) })
     })
     if (!byId('outcomes-panel').hidden) result.push(['Repository outcomes', byId('outcomes-body').textContent])
     return result
@@ -812,8 +1033,22 @@ const APP = `(function () {
   }
 
   byId('q').addEventListener('input', function (e) { state.q = e.target.value; table() })
+  document.querySelectorAll('[data-sort]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var key = b.getAttribute('data-sort')
+      state.sort = { key: key, dir: state.sort.key === key ? -state.sort.dir : -1 }
+      sortHeads(); table()
+    })
+  })
   document.querySelectorAll('[data-metric]').forEach(function (b) {
     b.addEventListener('click', function () { state.metric = b.getAttribute('data-metric'); document.querySelectorAll('[data-metric]').forEach(function (x) { x.classList.toggle('on', x === b) }); chart() })
+  })
+  document.querySelectorAll('[data-hours]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.hours = b.getAttribute('data-hours')
+      document.querySelectorAll('[data-hours]').forEach(function (x) { x.classList.toggle('on', x === b) })
+      hours()
+    })
   })
   document.querySelectorAll('[data-period]').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -849,11 +1084,12 @@ const APP = `(function () {
   var tree = (${navigation.toString()})(D.tasks)
   state.node = tree.home
   var colors = Array.from(new Set(tree.projects.map(function (n) { return n.label }).concat(D.tasks.map(function (t) { return t.project }))))
-  var recent = new Set(inDays(tree.home.rows, days(state.period)))
+  var recent = new Set(inDays(tree.home.rows, days(state.period)).map(function (t) { return t.base || t }))
   var initial = tree.home.rows.find(function (t) { return recent.has(t) && t.node.kind === 'child' })
     || tree.home.rows.find(function (t) { return recent.has(t) && t.node.children.length })
     || tree.home.rows.find(function (t) { return recent.has(t) })
   if (initial) openPath(initial.node.kind === 'child' ? initial.node : initial.node.children[0] || initial.node)
+  sortHeads()
   render()
 })()`
 
@@ -896,11 +1132,12 @@ export function boardHtml(tasks: Task[], now: number, metadata = '', footer = "M
 <div class="seg" role="group" aria-label="Metric">${seg('metric', [['time', 'Agent time'], ['cost', costLabel === 'Known cost' ? 'Cost' : costLabel], ['tokens', 'Tokens']], 'time')}</div></div>
 <div class="chart-wrap"><svg id="stream" role="img" aria-label="Per project and day"></svg><div class="tip" id="tip" hidden></div></div><div class="legend" id="legend"></div></section>
 <section class="card usage" id="usage-panel" hidden><h3>Models and token usage</h3><div class="sub" id="usage-note"></div><div class="usage-totals" id="usage-totals"></div><div id="usage-models"></div></section>
+<section class="card usage" id="mix-panel" hidden><h3>Where usage came from</h3><div class="sub">Share of credit value by who started each model request and by the reasoning effort it ran at, for the selected scope and period. A + marks a total that leaves out requests with no credit record.</div><div class="mix"><div><h4>Request source</h4><div id="mix-src"></div></div><div><h4>Reasoning effort</h4><div id="mix-effort"></div></div></div></section>
 <section class="card usage" id="outcomes-panel" hidden><h3>Repository outcomes</h3><div id="outcomes-body"></div></section>
-<section class="card usage" id="hours-panel" hidden><h3>Session starts by weekday and hour</h3><div class="sub">Browser local time; counts session starts, not hourly model usage. Period selection uses the recorded session date.</div><div class="hours-wrap"><table class="hours" aria-label="Session starts by weekday and local hour"><thead><tr><th scope="col">Day</th>${Array.from({ length: 24 }, (_, i) => `<th scope="col">${String(i).padStart(2, '0')}</th>`).join('')}</tr></thead><tbody id="hours-body"></tbody></table></div></section>
+<section class="card usage" id="hours-panel" hidden><div class="card-head"><div><h3 id="hours-title">Session starts by weekday and hour</h3><div class="sub" id="hours-note"></div></div><div class="seg" role="group" aria-label="Hours view">${seg('hours', [['starts', 'Starts'], ['active', 'Activity']], 'starts')}</div></div><div class="hours-wrap"><table class="hours" aria-label="Weekday and local hour"><thead><tr><th scope="col">Day</th>${Array.from({ length: 24 }, (_, i) => `<th scope="col">${String(i).padStart(2, '0')}</th>`).join('')}</tr></thead><tbody id="hours-body"></tbody></table></div></section>
 <div class="grid2">
 <section class="card list"><div class="list-head"><h3><span id="list-title">Threads</span><span class="n" id="count"></span></h3><label class="search">${SEARCH_ICON}<input id="q" type="search" placeholder="Search activity" aria-label="Search activity"></label></div>
-<div class="table-wrap"><table><thead><tr><th id="item">Thread</th><th class="r">Agent time</th><th class="r">${esc(costLabel === 'Known cost' ? 'Cost' : costLabel)}</th><th class="r">Tokens</th><th class="r">Turns</th><th>Tests</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th id="item" aria-sort="none"><button type="button" class="sort" data-sort="started" title="Sort by start time">Thread</button></th><th class="r" aria-sort="none"><button type="button" class="sort" data-sort="time">Agent time</button></th><th class="r" aria-sort="none"><button type="button" class="sort" data-sort="cost">${esc(costLabel === 'Known cost' ? 'Cost' : costLabel)}</button></th><th class="r" aria-sort="none"><button type="button" class="sort" data-sort="tokens">Tokens</button></th><th class="r" aria-sort="none"><button type="button" class="sort" data-sort="turns">Turns</button></th><th>Tests</th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <section class="card heat"><h3>Activity</h3><div class="sub">Agent time per day, last 12 weeks</div><svg id="heat" role="img" aria-label="Agent time per day, last 12 weeks"></svg>
 <div class="heroes"><div><div class="hero-label"><i style="color:#5fe08a">✦</i>Active days</div><div class="hero-value num" id="h-active"></div><div class="hero-sub" id="h-active-sub"></div></div>
 <div><div class="hero-label"><i style="color:#ffd166">◆</i>Streak</div><div class="hero-value num" id="h-streak"></div><div class="hero-sub" id="h-streak-sub"></div></div></div><div id="facts"></div></section>
