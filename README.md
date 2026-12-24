@@ -4,7 +4,7 @@ A local dashboard for exploring GitHub Copilot session usage alongside repositor
 
 > **Screenshots use fictional projects and usage.** The dashboard is a local snapshot, not an invoice or a measure of developer productivity.
 
-![Agent Outcomes dashboard overview showing example project activity, credit value, and token usage](assets/agent-outcomes-overview.png)
+![Agent Outcomes dashboard overview showing example project activity, credit value, token usage, and active time](assets/agent-outcomes-overview.png)
 
 ## What you can explore
 
@@ -17,7 +17,7 @@ A local dashboard for exploring GitHub Copilot session usage alongside repositor
 
 ### Models, usage, and tests
 
-![Example model usage, repository outcomes, and session-start matrix](assets/agent-outcomes-details.png)
+![Example model usage, request sources, repository outcomes, and agent activity by hour](assets/agent-outcomes-details.png)
 
 - View recorded requests, input and output tokens, reasoning tokens, cache reads and cache writes, the cache hit rate, and the average time to the first token by model. Cache tokens are already included in input; do not add them again. Reasoning is shown separately and is not added to totals.
 - See who started the work as a share of credit value: your prompts, the main agent, subagents, or context compaction, and the reasoning effort each request ran at.
